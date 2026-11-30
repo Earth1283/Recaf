@@ -138,11 +138,11 @@ public class ReInterpreter extends Interpreter<ReValue> implements Opcodes {
 
 	@Nonnull
 	@SuppressWarnings("DataFlowIssue") // Won't happen because we use arrays
-	private ReValue newArrayValue(@Nonnull Type type, int dimensions) {
+	private ReValue newArrayValue(@Nonnull Type type, int dimensions, @Nonnull Nullness nullness) {
 		if (dimensions == 0)
-			return newValue(type);
+			return newValue(type, nullness);
 		String descriptor = "[".repeat(Math.max(0, dimensions)) + type.getDescriptor();
-		return newValue(Type.getType(descriptor), Nullness.NOT_NULL);
+		return newValue(Type.getType(descriptor), nullness);
 	}
 
 	@Nullable
@@ -217,7 +217,7 @@ public class ReInterpreter extends Interpreter<ReValue> implements Opcodes {
 					case Type type -> {
 						int sort = type.getSort();
 						if (sort == Type.OBJECT || sort == Type.ARRAY) {
-							return ObjectValue.VAL_CLASS;
+							return ObjectValue.classLiteral(type);
 						} else if (sort == Type.METHOD) {
 							return ObjectValue.VAL_METHOD_TYPE;
 						} else {
@@ -709,13 +709,16 @@ public class ReInterpreter extends Interpreter<ReValue> implements Opcodes {
 
 		// Special case for the type of the "null" literal.
 		//
-		// A null reference can take the other reference's type, but two typed nulls still need
-		// their types merged. Returning either operand for that case makes the result depend on
-		// work-list order, so cyclic control flow can keep changing a frame forever.
+		// If merging into a non-null value, we want to degrade the nullness to unknown since it could
+		// be null or not null. This way the type is retained.
 		boolean value1IsNull = value1 instanceof ObjectValue ov1 && ov1.isNull();
 		boolean value2IsNull = value2 instanceof ObjectValue ov2 && ov2.isNull();
 		if (value1IsNull != value2IsNull)
-			return value1IsNull ? value2 : value1;
+			return mergeWithNullOfType(value1IsNull ? value2 : value1);
+
+		// Both values are null, or neither is.
+		// The merged array keeps the nullness that both operands share.
+		Nullness nullness = nullnessOf(value1).mergeWith(nullnessOf(value2));
 
 		// Convert type1 to its element type and array dimension. Arrays of primitive values are seen as
 		// Object arrays with one dimension less. Hence, the element type is always of Type.OBJECT sort.
@@ -742,7 +745,7 @@ public class ReInterpreter extends Interpreter<ReValue> implements Opcodes {
 
 		// The merge of array types of different dimensions is an Object array type.
 		if (dim1 != dim2)
-			return newArrayValue(Types.OBJECT_TYPE, Math.min(dim1, dim2));
+			return newArrayValue(Types.OBJECT_TYPE, Math.min(dim1, dim2), nullness);
 
 		// If the dimensions are the same, and there is no array aspect of these values
 		// then we want to merge the values in such a way that tracks state if possible.
@@ -762,19 +765,39 @@ public class ReInterpreter extends Interpreter<ReValue> implements Opcodes {
 		// Type1 and type2 have a Type.OBJECT sort by construction (see above),
 		// as expected by isAssignableFrom.
 		if (isAssignableFrom(type1, type2))
-			return newArrayValue(type1, dim1);
+			return newArrayValue(type1, dim1, nullness);
 		if (isAssignableFrom(type2, type1))
-			return newArrayValue(type2, dim1);
+			return newArrayValue(type2, dim1, nullness);
 
 		if (!isInterface(type1)) {
 			while (!Types.OBJECT_TYPE.equals(type1)) {
 				type1 = getSuperClass(type1);
 				if (isAssignableFrom(type1, type2))
-					return newArrayValue(type1, dim1);
+					return newArrayValue(type1, dim1, nullness);
 			}
 		}
 
-		return newArrayValue(Types.OBJECT_TYPE, dim1);
+		return newArrayValue(Types.OBJECT_TYPE, dim1, nullness);
+	}
+
+	/**
+	 * @param value
+	 * 		Non-null value to merge with a {@code null}.
+	 *
+	 * @return Merge of the value with a {@code null} of the value's type.
+	 */
+	@Nonnull
+	private ReValue mergeWithNullOfType(@Nonnull ReValue value) {
+		Type type = value.type();
+		ReValue nullOfType = value instanceof ArrayValue
+				? ArrayValue.of(type, Nullness.NULL)
+				: ObjectValue.object(type, Nullness.NULL);
+		try {
+			return value.mergeWith(nullOfType);
+		} catch (IllegalValueException t) {
+			logger.error("Failed ReValue merge of null with {}", value.getClass().getSimpleName(), t);
+			throw new IllegalStateException("Failed ReValue merge of null", t);
+		}
 	}
 
 	@Nonnull
@@ -943,6 +966,18 @@ public class ReInterpreter extends Interpreter<ReValue> implements Opcodes {
 			}
 			default -> throw new IllegalArgumentException("Unsupported array component type: " + componentType);
 		};
+	}
+
+	/**
+	 * @param value
+	 * 		Value to get the nullness of.
+	 * 		Values that are not objects are treated as possibly null.
+	 *
+	 * @return Nullness of the value.
+	 */
+	@Nonnull
+	private static Nullness nullnessOf(@Nonnull ReValue value) {
+		return value instanceof ObjectValue object ? object.nullness() : Nullness.UNKNOWN;
 	}
 
 	private static int knownInt(@Nonnull ReValue value) {

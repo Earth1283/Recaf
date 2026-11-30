@@ -36,6 +36,7 @@ import software.coley.recaf.util.analysis.Branching;
 import software.coley.recaf.util.analysis.Nullness;
 import software.coley.recaf.util.analysis.ReFrame;
 import software.coley.recaf.util.analysis.ReInterpreter;
+import software.coley.recaf.util.analysis.eval.model.ModelResult;
 import software.coley.recaf.util.analysis.lookup.InvokeStaticLookup;
 import software.coley.recaf.util.analysis.lookup.InvokeVirtualLookup;
 import software.coley.recaf.util.analysis.value.ArrayValue;
@@ -50,7 +51,9 @@ import software.coley.recaf.util.visitors.MemberFilteringVisitor;
 import software.coley.recaf.workspace.model.Workspace;
 import software.coley.recaf.workspace.model.resource.RuntimeWorkspaceResource;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -112,6 +115,14 @@ public class Evaluator {
 		this.maxSteps = maxSteps;
 		this.evaluateInternals = evaluateInternals;
 		this.evaluateClassInitializers = evaluateClassInitializers;
+	}
+
+	/**
+	 * @return Workspace that classes and resources are read from.
+	 */
+	@Nonnull
+	public Workspace getWorkspace() {
+		return workspace;
 	}
 
 	/**
@@ -381,14 +392,7 @@ public class Evaluator {
 	                                  @Nonnull List<ReValue> parameters,
 	                                  @Nonnull EvaluationContext context) throws UnknownValueException {
 		// Get the class node from the workspace or the per-evaluation override.
-		ClassNode classNode = context.classNodeOverrides.get(className);
-		if (classNode == null)
-			classNode = context.workspaceNodeCache.get(className);
-		if (classNode == null && classNodeProvider != null) {
-			classNode = classNodeProvider.apply(className);
-			if (classNode != null)
-				context.workspaceNodeCache.put(className, classNode);
-		}
+		ClassNode classNode = getProvidedNode(className, context);
 		if (classNode == null) {
 			ClassPathNode classPath = workspace.findClass(evaluateInternals, className);
 			if (classPath == null)
@@ -401,7 +405,7 @@ public class Evaluator {
 			classNode = new ClassNode();
 			ClassReader reader = classInfo.getClassReader();
 			reader.accept(classNode, ClassReader.SKIP_FRAMES | ClassReader.SKIP_DEBUG);
-			context.workspaceNodeCache.put(className, classNode);
+			context.getWorkspaceNodeCache().put(className, classNode);
 		}
 
 		// Find the method node in the class node and evaluate it.
@@ -456,13 +460,13 @@ public class Evaluator {
 	 * @return Result of evaluating the target method with the given parameters.
 	 */
 	@Nonnull
-	protected EvaluationResult evaluate(@Nonnull ClassNode classNode,
+	public EvaluationResult evaluate(@Nonnull ClassNode classNode,
 	                                    @Nonnull MethodNode methodNode,
 	                                    @Nullable ObjectValue classInstance,
 	                                    @Nonnull List<ReValue> parameters,
 	                                    @Nonnull EvaluationContext context) throws UnknownValueException {
 		// Cannot exceed max call depth.
-		if (context.callStack.size() - context.callStackSeedSize >= MAX_EVALUATION_CALL_DEPTH)
+		if (context.getCallStack().size() - context.getCallStackSeedSize() >= MAX_EVALUATION_CALL_DEPTH)
 			return EvaluationResult.cannotEvaluate("Maximum evaluator call depth exceeded");
 
 		// Active method entry is a JVM class-initialization boundary.
@@ -501,7 +505,7 @@ public class Evaluator {
 
 		// For instance methods, initialize the instance fields of the receiver so that they have a known state.
 		if (!AccessFlag.isStatic(methodNode.access) && classInstance instanceof InstancedObjectValue<?>)
-			initializeInstanceFields(classInstance, classNode.name);
+			initializeInstanceFields(classInstance, classNode.name, context);
 
 		// Create initial frame with every slot empty so unused and wide-value slots have valid state.
 		ExecutingFrame frame = new ExecutingFrame(methodNode, context, classNode.name);
@@ -520,14 +524,14 @@ public class Evaluator {
 		}
 
 		// Handle execution
-		context.callStack.add(new ClassMethodPair(classNode, methodNode));
-		List<ClassMethodPair> stack = List.copyOf(context.callStack);
+		context.getCallStack().add(new ClassMethodPair(classNode, methodNode));
+		List<ClassMethodPair> stack = List.copyOf(context.getCallStack());
 		InsnList instructions = methodNode.instructions;
 		notifyMethodEnter(classNode, methodNode, frame, stack);
 		try {
 			AbstractInsnNode pc = instructions.getFirst();
-			while (context.stepAllocation > 0) {
-				context.stepAllocation--;
+			while (context.getStepAllocation() > 0) {
+				context.consumeStep();
 				try {
 					// Evaluate the instruction and advance the program counter.
 					AbstractInsnNode executedInstruction = pc;
@@ -566,7 +570,7 @@ public class Evaluator {
 			}
 			return EvaluationResult.cannotEvaluate("Method did not yield an value in " + maxSteps + " steps");
 		} finally {
-			context.callStack.removeLast();
+			context.getCallStack().removeLast();
 		}
 	}
 
@@ -578,29 +582,62 @@ public class Evaluator {
 	 * 		Value to initialize fields for.
 	 * @param allocatedClassName
 	 * 		Internal name of the class that was allocated for the given instance.
+	 * @param context
+	 * 		Evaluation context containing the class-node override snapshot.
 	 */
-	private void initializeInstanceFields(@Nonnull ReValue instance, @Nonnull String allocatedClassName) {
+	private void initializeInstanceFields(@Nonnull ReValue instance, @Nonnull String allocatedClassName,
+	                                      @Nonnull EvaluationContext context) {
 		FieldCache cache = fieldCacheManager.getInstanceFieldCache(instance);
 		Set<String> visited = new HashSet<>();
 		String className = allocatedClassName;
 		while (className != null && visited.add(className)) {
-			ClassPathNode classPath = workspace.findClass(evaluateInternals, className);
-			if (classPath == null)
-				return;
-			JvmClassInfo classInfo = classPath.getValue().asJvmClass();
-			for (FieldMember field : classInfo.getFields()) {
-				if (AccessFlag.isStatic(field.getAccess()))
-					continue;
-				if (!cache.containsField(className, field.getName(), field.getDescriptor())) {
-					try {
-						cache.setField(className, field.getName(), field.getDescriptor(),
-								ReValue.ofTypeDefaultValue(Type.getType(field.getDescriptor())));
-					} catch (Exception ex) {
-						throw new IllegalStateException("Failed to initialize field " + className + '.' + field.getName(), ex);
-					}
-				}
+			// Overrides replace the workspace copy of a class, so they supply both its fields and its parent.
+			String superName;
+			ClassNode override = getProvidedNode(className, context);
+			if (override != null) {
+				for (FieldNode field : override.fields)
+					seedInstanceField(cache, className, field.access, field.name, field.desc);
+
+				superName = override.superName;
+			} else {
+				ClassPathNode classPath = workspace.findClass(evaluateInternals, className);
+				if (classPath == null)
+					return;
+
+				JvmClassInfo classInfo = classPath.getValue().asJvmClass();
+				for (FieldMember field : classInfo.getFields())
+					seedInstanceField(cache, className, field.getAccess(), field.getName(), field.getDescriptor());
+
+				superName = classInfo.getSuperName();
 			}
-			className = classInfo.getSuperName();
+			className = superName;
+		}
+	}
+
+	/**
+	 * Seeds an instance field with its JVM default, unless the cache already has a value for it.
+	 *
+	 * @param cache
+	 * 		Instance field cache to seed.
+	 * @param owner
+	 * 		Internal name of the class declaring the field.
+	 * @param access
+	 * 		Access flags of the field.
+	 * 		Static fields are not part of an instance, so they are skipped.
+	 * @param name
+	 * 		Field name.
+	 * @param desc
+	 * 		Field descriptor.
+	 */
+	private static void seedInstanceField(@Nonnull FieldCache cache, @Nonnull String owner, int access,
+	                                      @Nonnull String name, @Nonnull String desc) {
+		if (AccessFlag.isStatic(access) || cache.containsField(owner, name, desc))
+			return;
+
+		try {
+			cache.setField(owner, name, desc, ReValue.ofTypeDefaultValue(Type.getType(desc)));
+		} catch (Exception ex) {
+			throw new IllegalStateException("Failed to initialize field " + owner + '.' + name, ex);
 		}
 	}
 
@@ -619,24 +656,24 @@ public class Evaluator {
 	 * thrown result produced while initializing the class.
 	 */
 	@Nullable
-	private EvaluationResult initializeClassIfNeeded(@Nonnull String className, @Nonnull EvaluationContext context) {
+	public EvaluationResult initializeClassIfNeeded(@Nonnull String className, @Nonnull EvaluationContext context) {
 		// Skip if initializer evaluation is disabled.
 		// A supplied root node may be outside the workspace, so only require a workspace class when no per-evaluation override exists.
-		if (!evaluateClassInitializers || (context.classNodeOverrides.get(className) == null && workspace.findClass(evaluateInternals, className) == null))
+		if (!evaluateClassInitializers || (context.getClassNodeOverrides().get(className) == null && workspace.findClass(evaluateInternals, className) == null))
 			return null;
 
 		// Skip if the class has already been initialized in this evaluation.
-		if (context.initializedClasses.contains(className))
+		if (context.getInitializedClasses().contains(className))
 			return null;
 
 		// An initializer that previously failed isn't going to magically work the next time around.
 		// Skip if we already tried and saw a failure, and return the same failure result.
-		EvaluationResult failed = context.failedClassInitializers.get(className);
+		EvaluationResult failed = context.getFailedClassInitializers().get(className);
 		if (failed != null)
 			return failed;
 
 		// Skip if the class is already being initialized in this evaluation (cycle-breaking).
-		if (!context.initializingClasses.add(className))
+		if (!context.getInitializingClasses().add(className))
 			return null;
 
 		try {
@@ -651,7 +688,7 @@ public class Evaluator {
 			if (classNode.superName != null) {
 				EvaluationResult superclassResult = initializeClassIfNeeded(classNode.superName, context);
 				if (superclassResult != null) {
-					context.failedClassInitializers.put(className, superclassResult);
+					context.getFailedClassInitializers().put(className, superclassResult);
 					return superclassResult;
 				}
 			}
@@ -667,7 +704,7 @@ public class Evaluator {
 
 			// Classes without executable static initialization are complete after default seeding.
 			if (clinit == null) {
-				context.initializedClasses.add(className);
+				context.getInitializedClasses().add(className);
 				return null;
 			}
 
@@ -679,13 +716,13 @@ public class Evaluator {
 				result = EvaluationResult.cannotEvaluate(UNKNOWN_VALUE_REASON, e);
 			}
 			if (result instanceof EvaluationYieldResult) {
-				context.initializedClasses.add(className);
+				context.getInitializedClasses().add(className);
 				return null;
 			}
-			context.failedClassInitializers.put(className, result);
+			context.getFailedClassInitializers().put(className, result);
 			return result;
 		} finally {
-			context.initializingClasses.remove(className);
+			context.getInitializingClasses().remove(className);
 		}
 	}
 
@@ -758,8 +795,8 @@ public class Evaluator {
 
 		// Handle execution
 		AbstractInsnNode pc = instructionBlock.getFirst();
-		while (context.stepAllocation > 0) {
-			context.stepAllocation--;
+		while (context.getStepAllocation() > 0) {
+			context.consumeStep();
 			try {
 				// Evaluate the instruction and advance the program counter.
 				AbstractInsnNode executedInstruction = pc;
@@ -952,28 +989,10 @@ public class Evaluator {
 	 * @return Class node for the given class, or {@code null} if it is unavailable.
 	 */
 	@Nullable
-	private ClassNode getNode(@Nonnull String className, @Nullable EvaluationContext context) {
-		// Prefer the evaluation snapshot so nested calls use overrides from the current evaluation.
-		ClassNode override = context == null
-				? classNodeOverrides.get(className)
-				: context.classNodeOverrides.get(className);
-		if (override != null)
-			return override;
-
-		if (context != null) {
-			ClassNode cached = context.workspaceNodeCache.get(className);
-			if (cached != null)
-				return cached;
-		}
-
-		if (classNodeProvider != null) {
-			ClassNode provided = classNodeProvider.apply(className);
-			if (provided != null) {
-				if (context != null)
-					context.workspaceNodeCache.put(className, provided);
-				return provided;
-			}
-		}
+	public ClassNode getNode(@Nonnull String className, @Nullable EvaluationContext context) {
+		ClassNode provided = getProvidedNode(className, context);
+		if (provided != null)
+			return provided;
 
 		// Find the class in the workspace and parse it into a node.
 		ClassPathNode classPath = workspace.findClass(evaluateInternals, className);
@@ -983,8 +1002,34 @@ public class Evaluator {
 		ClassNode classNode = new ClassNode();
 		classPath.getValue().asJvmClass().getClassReader().accept(classNode, ClassReader.SKIP_FRAMES | ClassReader.SKIP_DEBUG);
 		if (context != null)
-			context.workspaceNodeCache.put(className, classNode);
+			context.getWorkspaceNodeCache().put(className, classNode);
 		return classNode;
+	}
+
+	@Nullable
+	private ClassNode getProvidedNode(@Nonnull String className, @Nullable EvaluationContext context) {
+		// Prefer the evaluation snapshot so nested calls use overrides from the current evaluation.
+		ClassNode override = context == null
+				? classNodeOverrides.get(className)
+				: context.getClassNodeOverrides().get(className);
+		if (override != null)
+			return override;
+
+		if (context != null) {
+			ClassNode cached = context.getWorkspaceNodeCache().get(className);
+			if (cached != null)
+				return cached;
+		}
+
+		if (classNodeProvider != null) {
+			ClassNode provided = classNodeProvider.apply(className);
+			if (provided != null) {
+				if (context != null)
+					context.getWorkspaceNodeCache().put(className, provided);
+				return provided;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -997,27 +1042,9 @@ public class Evaluator {
 	 * @return {@code true} if the class is concrete <i>(not abstract or an interface)</i> and can be instantiated.
 	 */
 	private boolean isConcreteClass(@Nonnull String className, @Nullable EvaluationContext context) {
-		// Check the override snapshot first.
-		ClassNode override = context == null
-				? classNodeOverrides.get(className)
-				: context.classNodeOverrides.get(className);
-		if (override != null)
-			return !AccessFlag.isAbstract(override.access) && !AccessFlag.isInterface(override.access);
-
-		if (context != null) {
-			ClassNode cached = context.workspaceNodeCache.get(className);
-			if (cached != null)
-				return !AccessFlag.isAbstract(cached.access) && !AccessFlag.isInterface(cached.access);
-		}
-
-		if (classNodeProvider != null) {
-			ClassNode provided = classNodeProvider.apply(className);
-			if (provided != null) {
-				if (context != null)
-					context.workspaceNodeCache.put(className, provided);
-				return !AccessFlag.isAbstract(provided.access) && !AccessFlag.isInterface(provided.access);
-			}
-		}
+		ClassNode provided = getProvidedNode(className, context);
+		if (provided != null)
+			return !AccessFlag.isAbstract(provided.access) && !AccessFlag.isInterface(provided.access);
 
 		// Check the workspace for a concrete class.
 		ClassPathNode classPath = workspace.findClass(evaluateInternals, className);
@@ -1028,26 +1055,36 @@ public class Evaluator {
 	}
 
 	/**
-	 * Checks whether a class is available through the current evaluation snapshot or the workspace.
-	 *
 	 * @param className
 	 * 		Internal class name to check.
 	 * @param context
 	 * 		Evaluation context containing any class overrides.
 	 * 		Evaluator-scope overrides will be used when passing {@code null}.
 	 *
-	 * @return {@code true} when the class can be resolved.
+	 * @return {@code true} when the class can be resolved from the workspace or an override.
 	 */
 	private boolean hasClass(@Nonnull String className, @Nullable EvaluationContext context) {
-		if (context != null && context.classNodeOverrides.containsKey(className))
+		if (context != null && context.getClassNodeOverrides().containsKey(className))
 			return true;
 		if (context == null && classNodeOverrides.containsKey(className))
 			return true;
-		if (context != null && context.workspaceNodeCache.containsKey(className))
+		if (context != null && context.getWorkspaceNodeCache().containsKey(className))
 			return true;
 		if (classNodeProvider != null && classNodeProvider.apply(className) != null)
 			return true;
 		return workspace.findClass(evaluateInternals, className) != null;
+	}
+
+	/**
+	 * @param className
+	 * 		Internal class name to check.
+	 * @param context
+	 * 		Evaluation context containing any class overrides.
+	 *
+	 * @return {@code true} when the class is defined by a non-internal workspace resource, or an override.
+	 */
+	private boolean isWorkspaceClass(@Nonnull String className, @Nonnull EvaluationContext context) {
+		return context.getClassNodeOverrides().containsKey(className) || workspace.findClass(false, className) != null;
 	}
 
 	/**
@@ -1060,7 +1097,7 @@ public class Evaluator {
 	 *
 	 * @return {@code true} when {@code parent} can be assigned from {@code child}.
 	 */
-	boolean isAssignableFrom(@Nonnull String parent, @Nonnull String child) {
+	public boolean isAssignableFrom(@Nonnull String parent, @Nonnull String child) {
 		// Delegate since the interpreter isn't exposed directly.
 		return interpreter.isAssignableFrom(parent, child);
 	}
@@ -1221,7 +1258,7 @@ public class Evaluator {
 	 * @return The concrete method if found, or {@code null} if no concrete implementation exists in the class hierarchy.
 	 */
 	@Nullable
-	protected ClassMethodPair resolveConcreteMethod(@Nonnull String className,
+	public ClassMethodPair resolveConcreteMethod(@Nonnull String className,
 	                                                @Nonnull String methodName,
 	                                                @Nonnull String descriptor) {
 		Set<String> visited = new HashSet<>();
@@ -1269,6 +1306,122 @@ public class Evaluator {
 		}
 
 		return null;
+	}
+
+	/**
+	 * Resolves the class that declares the given static method instruction.
+	 *
+	 * @param instruction
+	 * 		Static method instruction to resolve.
+	 * @param context
+	 * 		Evaluation context containing the class-node override snapshot.
+	 *
+	 * @return Name of the first class in the hierarchy that declares the method,
+	 * or {@code null} when none of the classes that we can see declare it.
+	 */
+	@Nullable
+	private String resolveStaticDeclaringClass(@Nonnull MethodInsnNode instruction, @Nonnull EvaluationContext context) {
+		Set<String> visited = null;
+		String className = instruction.owner;
+		while (className != null) {
+			// Check if this class declares the method, and take note of its parent in case it does not.
+			String superName;
+			ClassNode override = getProvidedNode(className, context);
+			if (override != null) {
+				for (MethodNode method : override.methods)
+					if (instruction.name.equals(method.name) && instruction.desc.equals(method.desc))
+						return className;
+				superName = override.superName;
+			} else {
+				ClassPathNode classPath = workspace.findClass(evaluateInternals, className);
+				if (classPath == null)
+					return null;
+				JvmClassInfo classInfo = classPath.getValue().asJvmClass();
+				if (classInfo.getDeclaredMethod(instruction.name, instruction.desc) != null)
+					return className;
+				superName = classInfo.getSuperName();
+			}
+
+			// Move on to the parent.
+			if (visited == null)
+				visited = new HashSet<>();
+			if (!visited.add(className))
+				return null;
+			className = superName;
+		}
+		return null;
+	}
+
+	/**
+	 * Resolves the class that declares the given field instruction.
+	 *
+	 * @param instruction
+	 * 		Field instruction to resolve.
+	 * @param context
+	 * 		Evaluation context containing the class-node override snapshot.
+	 *
+	 * @return Name of the first class or interface in the hierarchy that declares the field,
+	 * or the name used by the instruction when none of the types that we can see declare it.
+	 */
+	@Nonnull
+	private String resolveFieldOwner(@Nonnull FieldInsnNode instruction, @Nonnull EvaluationContext context) {
+		String owner = context.getFieldOwners().get(instruction);
+		if (owner == null) {
+			owner = searchFieldOwner(instruction, context);
+			context.getFieldOwners().put(instruction, owner);
+		}
+		return owner;
+	}
+
+	/**
+	 * @param instruction
+	 * 		Field instruction to resolve.
+	 * @param context
+	 * 		Evaluation context containing the class-node override snapshot.
+	 *
+	 * @return Result of {@link #resolveFieldOwner(FieldInsnNode, EvaluationContext)} without consulting the cache of earlier results.
+	 */
+	@Nonnull
+	private String searchFieldOwner(@Nonnull FieldInsnNode instruction, @Nonnull EvaluationContext context) {
+		Deque<String> pending = new ArrayDeque<>();
+		Set<String> visited = new HashSet<>();
+		pending.push(instruction.owner);
+		while (!pending.isEmpty()) {
+			String className = pending.pop();
+			if (!visited.add(className))
+				continue;
+
+			// Check if this class declares the field, and take note of its parents in case it does not.
+			String superName;
+			List<String> interfaces;
+			ClassNode override = getProvidedNode(className, context);
+			if (override != null) {
+				for (FieldNode field : override.fields)
+					if (instruction.name.equals(field.name) && instruction.desc.equals(field.desc))
+						return className;
+
+				superName = override.superName;
+				interfaces = override.interfaces;
+			} else {
+				ClassPathNode classPath = workspace.findClass(evaluateInternals, className);
+				if (classPath == null)
+					continue;
+
+				JvmClassInfo classInfo = classPath.getValue().asJvmClass();
+				if (classInfo.getDeclaredField(instruction.name, instruction.desc) != null)
+					return className;
+
+				superName = classInfo.getSuperName();
+				interfaces = classInfo.getInterfaces();
+			}
+
+			if (superName != null)
+				pending.push(superName);
+
+			for (int i = interfaces.size() - 1; i >= 0; i--)
+				pending.push(interfaces.get(i));
+		}
+		return instruction.owner;
 	}
 
 	/**
@@ -1419,7 +1572,7 @@ public class Evaluator {
 				}
 				case ATHROW -> true;
 				case NEW -> insn instanceof TypeInsnNode tin &&
-						(context.models.supportsAllocation(tin.desc)
+						(context.getModels().supportsAllocation(tin.desc)
 								|| instanceFactory.isSupportedType(tin.desc)
 								|| exceptionHandler.isThrowableType(tin.desc)
 								|| isConcreteClass(tin.desc, context));
@@ -1437,8 +1590,12 @@ public class Evaluator {
 								|| exceptionHandler.isThrowablePrintStackTrace(min))
 							yield true;
 
+						// Cloning of primitive arrays is modeled directly.
+						if (isPrimitiveArrayClone(min))
+							yield true;
+
 						// Check if the method is a known constructor supported by one of the model types.
-						if (min.getOpcode() == INVOKESPECIAL && context.models.supportsConstructor(min))
+						if (min.getOpcode() == INVOKESPECIAL && context.getModels().supportsConstructor(min))
 							yield true;
 
 						// Check if the method can be instanced.
@@ -1450,7 +1607,7 @@ public class Evaluator {
 							yield true;
 
 						// Check if the method is supported by the model types for instance dispatch.
-						if (min.getOpcode() != INVOKESPECIAL && context.models.supportsInstance(min))
+						if (min.getOpcode() != INVOKESPECIAL && context.getModels().supportsInstance(min))
 							yield true;
 
 						// Check if the symbolic owner exists for runtime receiver dispatch.
@@ -1468,7 +1625,7 @@ public class Evaluator {
 				case INVOKESTATIC -> {
 					if (insn instanceof MethodInsnNode min) {
 						// Check if the method is supported by the model types for static dispatch.
-						if (context.models.supportsStatic(min))
+						if (context.getModels().supportsStatic(min))
 							yield true;
 
 						// Check if we have a static method handler for the method.
@@ -1613,7 +1770,7 @@ public class Evaluator {
 
 						// Try to get a modeled instance for the type.
 						// If we don't have a model implementation for the type we'll fall back to normal allocation.
-						ObjectValue modeledInstance = context.models.allocate(tin.desc, context);
+						ObjectValue modeledInstance = context.getModels().allocate(tin.desc, context);
 						if (modeledInstance != null) {
 							push(modeledInstance);
 							yield insn.getNext();
@@ -1626,7 +1783,7 @@ public class Evaluator {
 							push(exceptionHandler.newThrowable(tin.desc, null));
 						} else {
 							InstancedObjectValue<?> instance = new InstancedObjectValue<>(type);
-							initializeInstanceFields(instance, tin.desc);
+							initializeInstanceFields(instance, tin.desc, context);
 							push(instance);
 						}
 						yield insn.getNext();
@@ -1635,15 +1792,18 @@ public class Evaluator {
 				}
 				case GETFIELD -> {
 					if (insn instanceof FieldInsnNode fieldInsn) {
+						// Fields are inherited, so the declaring class can be a parent of the class that the instruction names.
+						String fieldOwner = resolveFieldOwner(fieldInsn, context);
+
 						// Try to get the field value from the instance cache.
 						ReValue receiver = peek();
 						ReValue value = fieldCacheManager.getInstanceFieldCache(receiver)
-								.getField(fieldInsn.owner, fieldInsn.name, fieldInsn.desc);
+								.getField(fieldOwner, fieldInsn.name, fieldInsn.desc);
 						if (value != null) {
 							value = adaptValue(value, v -> {
 								// If the value is adapted, we need to update the cache with the adapted value.
 								fieldCacheManager.getInstanceFieldCache(receiver)
-										.setField(fieldInsn.owner, fieldInsn.name, fieldInsn.desc, v);
+										.setField(fieldOwner, fieldInsn.name, fieldInsn.desc, v);
 							});
 
 							pop(); // Pop receiver
@@ -1659,21 +1819,24 @@ public class Evaluator {
 				}
 				case GETSTATIC -> {
 					if (insn instanceof FieldInsnNode fieldInsn) {
+						// Static fields are also inherited.
+						String fieldOwner = resolveFieldOwner(fieldInsn, context);
+
 						// GETSTATIC is a JVM active-use boundary, so run static initialization before cache lookup.
-						EvaluationResult initializationResult = initializeClassIfNeeded(fieldInsn.owner, context);
+						EvaluationResult initializationResult = initializeClassIfNeeded(fieldOwner, context);
 						if (initializationResult instanceof EvaluationFailureResult failure)
 							throw new NestedEvaluationFailure(failure);
 						if (initializationResult instanceof EvaluationThrowsResult(ReValue exception))
 							yield exceptionHandler.routeException(this, exception, insn);
 
 						// Try to get the field value from the static cache.
-						ReValue value = fieldCacheManager.getStaticFieldCache(fieldInsn.owner)
-								.getField(fieldInsn.owner, fieldInsn.name, fieldInsn.desc);
+						ReValue value = fieldCacheManager.getStaticFieldCache(fieldOwner)
+								.getField(fieldOwner, fieldInsn.name, fieldInsn.desc);
 						if (value != null) {
 							value = adaptValue(value, v -> {
 								// If the value is adapted, we need to update the cache with the adapted value.
-								fieldCacheManager.getStaticFieldCache(fieldInsn.owner)
-										.setField(fieldInsn.owner, fieldInsn.name, fieldInsn.desc, v);
+								fieldCacheManager.getStaticFieldCache(fieldOwner)
+										.setField(fieldOwner, fieldInsn.name, fieldInsn.desc, v);
 							});
 							push(value);
 							yield insn.getNext();
@@ -1695,18 +1858,21 @@ public class Evaluator {
 				case PUTFIELD -> {
 					// Assign the top value to the instance field in the cache.
 					if (insn instanceof FieldInsnNode fin) {
+						String fieldOwner = resolveFieldOwner(fin, context);
 						ReValue value = pop();
 						ReValue receiver = pop();
 						fieldCacheManager.getInstanceFieldCache(receiver)
-								.setField(fin.owner, fin.name, fin.desc, value);
+								.setField(fieldOwner, fin.name, fin.desc, value);
 						yield insn.getNext();
 					}
 					throw new AnalyzerException(insn, "Invalid putfield state");
 				}
 				case PUTSTATIC -> {
 					if (insn instanceof FieldInsnNode fin) {
+						String fieldOwner = resolveFieldOwner(fin, context);
+
 						// PUTSTATIC is a JVM active-use boundary, so run static initialization before caching the write.
-						EvaluationResult initializationResult = initializeClassIfNeeded(fin.owner, context);
+						EvaluationResult initializationResult = initializeClassIfNeeded(fieldOwner, context);
 						if (initializationResult instanceof EvaluationFailureResult failure)
 							throw new NestedEvaluationFailure(failure);
 						if (initializationResult instanceof EvaluationThrowsResult(ReValue exception))
@@ -1714,8 +1880,8 @@ public class Evaluator {
 
 						// Assign the top value to the static field in the cache.
 						ReValue value = pop();
-						fieldCacheManager.getStaticFieldCache(fin.owner)
-								.setField(fin.owner, fin.name, fin.desc, value);
+						fieldCacheManager.getStaticFieldCache(fieldOwner)
+								.setField(fieldOwner, fin.name, fin.desc, value);
 						yield insn.getNext();
 					}
 					throw new AnalyzerException(insn, "Invalid putstatic state");
@@ -1740,7 +1906,7 @@ public class Evaluator {
 
 						// First try to dispatch the constructor through the model types, which can handle some special cases.
 						// If the model handles the constructor, we can skip normal evaluation.
-						ModelResult modeledConstructor = context.models.invokeConstructor(min, receiver, valueList, context);
+						ModelResult modeledConstructor = context.getModels().invokeConstructor(min, receiver, valueList, context);
 						if (modeledConstructor.handled()) yield switch (modeledConstructor.result()) {
 							case EvaluationYieldResult ignored -> insn.getNext();
 							case EvaluationThrowsResult thrown ->
@@ -1755,6 +1921,8 @@ public class Evaluator {
 								try {
 									Object instance = mapper.map(instancedReceiver, valueList);
 									instancedReceiver.setRealInstance(Unchecked.cast(instance));
+								} catch (AnalyzerException ex) {
+									throw ex;
 								} catch (Throwable t) {
 									// A failed registered mapper must surface instead of leaving the host-backed receiver uninitialized.
 									yield exceptionHandler.routeException(this, exceptionHandler.newThrowable(t), insn);
@@ -1820,6 +1988,14 @@ public class Evaluator {
 
 						// Get the receiver and check if it's a throwable, in which case we can handle the getStackTrace call.
 						ObjectValue receiver = requireObject(pop());
+						if (isPrimitiveArrayClone(min)
+								&& receiver instanceof ArrayValue array
+								&& array.isNotNull()
+								&& array.getFirstDimensionLength().isPresent()) {
+							// The clone is a distinct mutable array holding the same contents.
+							push(ArrayValueMutableImpl.wrap(new ArrayValueImpl(array.type(), Nullness.NOT_NULL, array.getFirstDimensionLength().getAsInt(), array::getValue)));
+							yield insn.getNext();
+						}
 						if (exceptionHandler.isThrowableGetStackTrace(min) && receiver instanceof ThrowableValue throwable) {
 							// TODO: Not all throwable types fill in the stack trace, we just assume they do here.
 							push(exceptionHandler.createStackTrace(throwable));
@@ -1845,7 +2021,7 @@ public class Evaluator {
 
 						// Check if the method is supported by the model types for instance dispatch.
 						boolean isVoid = Type.getReturnType(min.desc) == Type.VOID_TYPE;
-						ModelResult modeledInstance = context.models.invokeInstance(min, receiver, valueList, context);
+						ModelResult modeledInstance = context.getModels().invokeInstance(min, receiver, valueList, context);
 						if (modeledInstance.handled()) yield switch (modeledInstance.result()) {
 							case EvaluationYieldResult yielded -> {
 								if (!isVoid)
@@ -1869,6 +2045,8 @@ public class Evaluator {
 										push(result);
 										yield insn.getNext();
 									}
+								} catch (AnalyzerException ex) {
+									throw ex;
 								} catch (Throwable t) {
 									yield exceptionHandler.routeException(this, exceptionHandler.newThrowable(t), insn);
 								}
@@ -1935,7 +2113,15 @@ public class Evaluator {
 				case INVOKESTATIC -> {
 					if (insn instanceof MethodInsnNode min) {
 						// INVOKESTATIC is a JVM active-use boundary, so run static initialization before static dispatch.
-						EvaluationResult initializationResult = initializeClassIfNeeded(min.owner, context);
+						String initializedClass = min.owner;
+						if (evaluateClassInitializers) {
+							// The class that initializes is the one declaring the method,
+							// which may be a parent of the class the instruction names.
+							String declaring = resolveStaticDeclaringClass(min, context);
+							if (declaring != null)
+								initializedClass = declaring;
+						}
+						EvaluationResult initializationResult = initializeClassIfNeeded(initializedClass, context);
 						if (initializationResult instanceof EvaluationFailureResult failure)
 							throw new NestedEvaluationFailure(failure);
 						if (initializationResult instanceof EvaluationThrowsResult(ReValue exception))
@@ -1947,7 +2133,7 @@ public class Evaluator {
 							valueList.addFirst(pop());
 
 						// Check if the method is supported by the model types for static dispatch.
-						ModelResult modeledStatic = context.models.invokeStatic(min, valueList, context);
+						ModelResult modeledStatic = context.getModels().invokeStatic(min, valueList, context);
 						if (modeledStatic.handled()) yield switch (modeledStatic.result()) {
 							case EvaluationYieldResult yielded -> {
 								if (Type.getReturnType(min.desc) != Type.VOID_TYPE)
@@ -1989,6 +2175,8 @@ public class Evaluator {
 									returnValue.setRealInstance(Unchecked.cast(value));
 									push(returnValue);
 									yield insn.getNext();
+								} catch (AnalyzerException ex) {
+									throw ex;
 								} catch (Throwable t) {
 									yield exceptionHandler.routeException(this, exceptionHandler.newThrowable(t), insn);
 								}
@@ -1996,8 +2184,9 @@ public class Evaluator {
 						}
 
 						// Check if the method is defined in the workspace and can be evaluated.
-						if (canEvaluate(min.owner, min.name, min.desc)) {
-							EvaluationResult result = Evaluator.this.evaluate(min.owner, min.name, min.desc, null, valueList, context);
+						String declaringClass = resolveStaticDeclaringClass(min, context);
+						if (declaringClass != null && canEvaluate(declaringClass, min.name, min.desc)) {
+							EvaluationResult result = Evaluator.this.evaluate(declaringClass, min.name, min.desc, null, valueList, context);
 							switch (result) {
 								case EvaluationYieldResult yielded -> {
 									if (isVoid)
@@ -2009,12 +2198,20 @@ public class Evaluator {
 									yield exceptionHandler.routeException(this, thrown.exception(), insn);
 								}
 								case EvaluationFailureResult failure -> {
-									// Path-based support checking must propagate an unsupported nested operation,
-									// rather than letting an unknown return value hide that failed operation.
-									if (allowUnsupportedUnreachableInstructions) throw new NestedEvaluationFailure(failure);
-									// No-op, fallthrough will attempt to handle this.
+									// The callee may have already changed the values we passed to it before it failed.
+									// Skipping over it would carry on with a state it never would have left behind.
+									if (allowUnsupportedUnreachableInstructions || Evaluator.this.isWorkspaceClass(declaringClass, context))
+										throw new NestedEvaluationFailure(failure);
+
+									// Otherwise, fallthrough will attempt to handle this.
 								}
 							}
+						} else if (Evaluator.this.isWorkspaceClass(min.owner, context)) {
+							// The workspace defines the class being called, but we cannot evaluate the method that the call resolves to.
+							// Falling through to the interpreter would have it treat the call as if it had no effect
+							// on the values we pass to it, which is wrong for a callee that modifies an array in place.
+							throw new NestedEvaluationFailure(EvaluationResult.cannotEvaluate(
+									"Invoke-static call could not be evaluated: " + min.owner + '.' + min.name + min.desc));
 						}
 
 						// If the method is not modeled, check if we have a registered lookup for it.
@@ -2077,9 +2274,32 @@ public class Evaluator {
 					yield insn.getNext();
 				}
 			};
+
+			// Adapt the result of method and dynamic invocations to ensure that arrays returned by modeled calls
+			// are properly made mutable and shared between caller and callee.
+			if (insn instanceof MethodInsnNode || insn instanceof InvokeDynamicInsnNode)
+				adaptInvocationResult(insn);
+
 			if (next == null)
 				throw NoNextException.INSTANCE;
 			return next;
+		}
+
+		/**
+		 * Replaces the top value on the stack with an adapted version if it is an array and not already mutable.
+		 * Facilitates immutable array values returned from modeled calls being shared between caller and callee.
+		 *
+		 * @param insn
+		 * 		Invocation instruction that was just evaluated.
+		 */
+		private void adaptInvocationResult(@Nonnull AbstractInsnNode insn) {
+			String desc = insn instanceof MethodInsnNode min ? min.desc : ((InvokeDynamicInsnNode) insn).desc;
+			int top = getStackSize() - 1;
+			if (top >= 0
+					&& Type.getReturnType(desc).getSort() == Type.ARRAY
+					&& getStack(top) instanceof ArrayValue array
+					&& !(array instanceof ArrayValueMutableImpl))
+				setStack(top, adaptValue(array));
 		}
 
 		/**
@@ -2206,6 +2426,17 @@ public class Evaluator {
 						return v;
 					})
 					.toList();
+		}
+
+		private static boolean isPrimitiveArrayClone(@Nonnull MethodInsnNode insn) {
+			if (insn.getOpcode() != INVOKEVIRTUAL
+					|| !insn.name.equals("clone")
+					|| !insn.desc.equals("()Ljava/lang/Object;")
+					|| insn.owner.isEmpty()
+					|| insn.owner.charAt(0) != '[')
+				return false;
+			int elementSort = Type.getObjectType(insn.owner).getElementType().getSort();
+			return elementSort != Type.OBJECT && elementSort != Type.ARRAY;
 		}
 	}
 

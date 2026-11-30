@@ -6,8 +6,11 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import javafx.application.Platform;
+import javafx.beans.property.DoubleProperty;
 import javafx.geometry.Dimension2D;
 import javafx.geometry.Rectangle2D;
+import javafx.scene.Parent;
+import javafx.scene.Scene;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
 import javafx.stage.WindowEvent;
@@ -16,6 +19,8 @@ import software.coley.collections.Unchecked;
 import software.coley.collections.observable.ObservableList;
 import software.coley.recaf.analytics.logging.Logging;
 import software.coley.recaf.services.Service;
+import software.coley.recaf.ui.config.WindowScaleConfig;
+import software.coley.recaf.ui.pane.ScalePane;
 import software.coley.recaf.ui.window.IdentifiableStage;
 import software.coley.recaf.ui.window.QuickNavWindow;
 import software.coley.recaf.util.NodeEvents;
@@ -53,6 +58,7 @@ public class WindowManager implements Service {
 	// Manager instance data
 	private final WindowStyling windowStyling;
 	private final WindowManagerConfig config;
+	private final WindowScaleConfig scaleConfig;
 	private final ObservableList<Stage> activeWindows = new ObservableList<>();
 	private final Map<String, Instance.Handle<IdentifiableStage>> deferredStages = new HashMap<>();
 	private final Map<String, Stage> windowMappings = new ConcurrentHashMap<>();
@@ -61,9 +67,10 @@ public class WindowManager implements Service {
 
 	@Inject
 	public WindowManager(@Nonnull WindowStyling windowStyling, @Nonnull WindowManagerConfig config,
-	                     @Nonnull Instance<IdentifiableStage> stages) {
+	                     @Nonnull WindowScaleConfig scaleConfig, @Nonnull Instance<IdentifiableStage> stages) {
 		this.windowStyling = windowStyling;
 		this.config = config;
+		this.scaleConfig = scaleConfig;
 
 		for (var handle : stages.handles()) {
 			var deferred = handle.getBean().getBeanClass().getAnnotation(IdentifiableStage.OnDemand.class);
@@ -112,6 +119,8 @@ public class WindowManager implements Service {
 	}
 
 	private void trackStage(String id, Stage stage) {
+		applyScale(stage);
+
 		// Add custom stylesheets if any are registered.
 		if (!windowStyling.getStylesheetUris().isEmpty())
 			NodeEvents.runOnceIfPresentOrOnChange(stage.sceneProperty(),
@@ -177,6 +186,18 @@ public class WindowManager implements Service {
 		// Register id --> stage
 		windowMappings.put(id, stage);
 		logger.trace("Register stage: {}", id);
+	}
+
+	/**
+	 * Wraps the stage's scene root in a {@link ScalePane}.
+	 *
+	 * @param stage
+	 * 		Stage to apply scaling to.
+	 */
+	private void applyScale(@Nonnull Stage stage) {
+		var scale = scaleConfig.scaleProperty();
+		stage.sceneProperty().addListener((_, _, scene) -> wrapSceneRoot(scene, scale));
+		wrapSceneRoot(stage.getScene(), scale);
 	}
 
 	/**
@@ -290,6 +311,25 @@ public class WindowManager implements Service {
 	@Override
 	public WindowManagerConfig getServiceConfig() {
 		return config;
+	}
+
+	/**
+	 * Wraps the scene root in a {@link ScalePane} if it is not already wrapped.
+	 *
+	 * @param scene
+	 * 		Scene to wrap.
+	 * @param scale
+	 * 		Scale property to bind to the scale pane.
+	 */
+	private static void wrapSceneRoot(@Nullable Scene scene, @Nonnull DoubleProperty scale) {
+		if (scene == null)
+			return;
+
+		Parent root = scene.getRoot();
+		if (root == null || root instanceof ScalePane)
+			return;
+
+		scene.setRoot(new ScalePane(root, scale));
 	}
 
 	/**

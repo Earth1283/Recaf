@@ -65,6 +65,10 @@ public class Types {
 			"Ljava/lang/Double;",
 			"Ljava/lang/Long;"
 	);
+	/** @see #isValidSignature(String, SignatureContext) */
+	public static final int MAX_SIGNATURE_NESTING = 128;
+	/** @see #isValidSignature(String, SignatureContext) */
+	public static final int MAX_SIGNATURE_TYPE_PARAMETERS = 256;
 
 	/**
 	 * @param desc
@@ -253,6 +257,17 @@ public class Types {
 
 	/**
 	 * @param type
+	 * 		Some type.
+	 *
+	 * @return Component type of an array, or {@code null} for all other types.
+	 */
+	@Nullable
+	public static Type getComponentType(@Nonnull Type type) {
+		return type.getSort() == Type.ARRAY ? Type.getType(type.getDescriptor().substring(1)) : null;
+	}
+
+	/**
+	 * @param type
 	 * 		Some internal type name.
 	 *
 	 * @return {@code true} for super-types of arrays.
@@ -361,6 +376,32 @@ public class Types {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * Unlike {@link #isValidDesc(String)}, this accepts primitive descriptors, and rejects method descriptors.
+	 *
+	 * @param desc
+	 * 		Field descriptor to check.
+	 *
+	 * @return {@code true} when the descriptor is a primitive or reference type that ASM can parse.
+	 */
+	public static boolean isValidFieldDesc(@Nullable String desc) {
+		if (desc == null || desc.isEmpty())
+			return false;
+		if (desc.length() == 1)
+			return "ZCBSIFJD".indexOf(desc.charAt(0)) >= 0;
+		return desc.charAt(0) != '(' && isValidDesc(desc);
+	}
+
+	/**
+	 * @param desc
+	 * 		Method descriptor to check.
+	 *
+	 * @return {@code true} when the descriptor is a method type that ASM can parse.
+	 */
+	public static boolean isValidMethodDesc(@Nullable String desc) {
+		return desc != null && desc.startsWith("(") && isValidDesc(desc);
 	}
 
 	/**
@@ -618,6 +659,54 @@ public class Types {
 	}
 
 	/**
+	 * @param type
+	 * 		Some type, either primitive, void, object, or array.
+	 *
+	 * @return Binary name of the type, with dots. Arrays use their descriptor.
+	 */
+	@Nonnull
+	public static String getBinaryName(@Nonnull Type type) {
+		return switch (type.getSort()) {
+			case Type.ARRAY -> type.getDescriptor().replace('/', '.');
+			case Type.OBJECT -> type.getInternalName().replace('/', '.');
+			default -> type.getClassName(); // Primitives, such as 'int'.
+		};
+	}
+
+	/**
+	 * @param type
+	 * 		Some type.
+	 *
+	 * @return Name of the type, following {@link Class#getTypeName()}. Arrays use their component's name.
+	 */
+	@Nonnull
+	public static String getTypeName(@Nonnull Type type) {
+		if (type.getSort() == Type.ARRAY)
+			return getTypeName(type.getElementType()) + "[]".repeat(type.getDimensions());
+		return getBinaryName(type);
+	}
+
+	/**
+	 * @param type
+	 * 		Some type.
+	 *
+	 * @return Package of the type, following {@link Class#getPackageName()}. Arrays use their element's package,
+	 * and primitives are in {@code java.lang}.
+	 */
+	@Nonnull
+	public static String getPackageName(@Nonnull Type type) {
+		return switch (type.getSort()) {
+			case Type.ARRAY -> getPackageName(type.getElementType());
+			case Type.OBJECT -> {
+				String internalName = type.getInternalName();
+				int slash = internalName.lastIndexOf('/');
+				yield slash < 0 ? "" : internalName.substring(0, slash).replace('/', '.');
+			}
+			default -> "java.lang";
+		};
+	}
+
+	/**
 	 * @param signature
 	 * 		Class declaration signature.
 	 *
@@ -660,6 +749,10 @@ public class Types {
 			return true;
 		if (signature.isEmpty())
 			return false;
+
+		if (exceedsSignatureLimits(signature))
+			return false;
+
 		try {
 			switch (context) {
 				case CLASS -> CheckClassAdapter.checkClassSignature(signature);
@@ -670,6 +763,39 @@ public class Types {
 		} catch (Throwable t) {
 			return false;
 		}
+	}
+
+	/**
+	 * @param signature Signature to check.
+	 * @return {@code true} if the signature exceeds the limits defined by {@link #MAX_SIGNATURE_NESTING} and {@link #MAX_SIGNATURE_TYPE_PARAMETERS}.
+	 */
+	private static boolean exceedsSignatureLimits(@Nonnull String signature) {
+		int nesting = 0;
+		int dimensions = 0;
+		int bounds = 0;
+		for (int i = 0, length = signature.length(); i < length; i++) {
+			char c = signature.charAt(i);
+
+			// Each array dimension wraps the type that follows it, so a long run of them recurses like type arguments do.
+			if (c == '[') {
+				if (nesting + ++dimensions > MAX_SIGNATURE_NESTING)
+					return true;
+				continue;
+			}
+
+			dimensions = 0;
+			if (c == '<') {
+				if (++nesting > MAX_SIGNATURE_NESTING)
+					return true;
+			} else if (c == '>') {
+				if (nesting > 0)
+					nesting--;
+			} else if (c == ':') {
+				if (++bounds > MAX_SIGNATURE_TYPE_PARAMETERS)
+					return true;
+			}
+		}
+		return false;
 	}
 
 	/**
