@@ -3,21 +3,30 @@ package software.coley.recaf.services.decompile.cfr;
 import jakarta.annotation.Nonnull;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import org.benf.cfr.reader.api.CfrDriver;
+import org.benf.cfr.reader.Main;
 import org.benf.cfr.reader.bytecode.analysis.structured.statement.StructuredComment;
+import org.benf.cfr.reader.bytecode.analysis.types.JavaTypeInstance;
+import org.benf.cfr.reader.state.ClassFileSourceWrapper;
+import org.benf.cfr.reader.state.DCCommonState;
+import org.benf.cfr.reader.state.TypeUsageInformation;
 import org.benf.cfr.reader.util.CfrVersionInfo;
 import org.benf.cfr.reader.util.DecompilerComment;
+import org.benf.cfr.reader.util.getopt.OptionsImpl;
+import org.benf.cfr.reader.util.output.Dumper;
+import org.benf.cfr.reader.util.output.IllegalIdentifierDump;
+import org.benf.cfr.reader.util.output.SinkDumperFactory;
+import org.benf.cfr.reader.util.output.SummaryDumper;
 import software.coley.recaf.info.JvmClassInfo;
 import software.coley.recaf.services.decompile.AbstractJvmDecompiler;
 import software.coley.recaf.services.decompile.DecompileDiagnostic;
 import software.coley.recaf.services.decompile.DecompileResult;
+import software.coley.recaf.services.decompile.DecompilationRetryBudget;
 import software.coley.recaf.services.workspace.WorkspaceManager;
 import software.coley.recaf.util.ReflectUtil;
 import software.coley.recaf.workspace.model.Workspace;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -32,7 +41,10 @@ import java.util.regex.Pattern;
 @ApplicationScoped
 public class CfrDecompiler extends AbstractJvmDecompiler {
 	public static final String NAME = "CFR";
-	private static final Pattern METHOD_FAILURE = Pattern.compile("(?m)^\\h*\\* (This method has failed to decompile\\.|Unable to fully structure code)");
+	private static final Pattern METHOD_FAILURE = Pattern.compile("(?m)^\\h*\\* This method has failed to decompile\\.");
+	private static final Pattern UNSTRUCTURED_CODE = Pattern.compile("(?m)^\\h*\\* Unable to fully structure code");
+	private static final Pattern UNSTRUCTURED_JUMP = Pattern.compile("(?m)\\*\\* GOTO lbl\\d+\\h*$");
+	private static final Pattern PSEUDOCODE = Pattern.compile("(?m)\\*\\* [^\\r\\n]*$");
 	private static final String TOO_OPTIMISTIC_SWITCH = "SwitchStringRewriter$TooOptimisticMatchException";
 	private final CfrConfig config;
 
@@ -57,16 +69,11 @@ public class CfrDecompiler extends AbstractJvmDecompiler {
 	@Nonnull
 	@Override
 	protected DecompileResult decompileInternal(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo) {
-		String name = classInfo.getName();
-		ClassSource source = new ClassSource(workspace, classInfo, info -> nestedClassView(workspace, name, info));
-		SinkFactoryImpl sink = new SinkFactoryImpl();
 		Map<String, String> options = config.toMap();
-		CfrDriver driver = new CfrDriver.Builder()
-				.withClassFileSource(source)
-				.withOutputSink(sink)
-				.withOptions(options)
-				.build();
-		driver.analyse(Collections.singletonList(name));
+		DecompilationRetryBudget budget = DecompilationRetryBudget.inspect(classInfo);
+		if (!budget.allowsCfrMethodRecovery())
+			options.putIfAbsent("recover", "false");
+		SinkFactoryImpl sink = analyse(workspace, classInfo, options);
 		String decompile = sink.getDecompilation();
 		int configHash = getConfig().getHash();
 		if (decompile == null) {
@@ -77,34 +84,73 @@ public class CfrDecompiler extends AbstractJvmDecompiler {
 			});
 			return new DecompileResult(exception, configHash);
 		}
-		if (decompile.contains(TOO_OPTIMISTIC_SWITCH) && !"true".equals(options.get("decodestringswitch"))
-				&& !"false".equals(options.get("decodestringswitch"))) {
+		if (budget.allowsWholeClassRetry() && !Thread.currentThread().isInterrupted()
+				&& decompile.contains(TOO_OPTIMISTIC_SWITCH) && !options.containsKey("decodestringswitch")) {
 			Map<String, String> retryOptions = new HashMap<>(options);
 			retryOptions.put("decodestringswitch", "false");
-			ClassSource retrySource = new ClassSource(workspace, classInfo, info -> nestedClassView(workspace, name, info));
-			SinkFactoryImpl retrySink = new SinkFactoryImpl();
-			new CfrDriver.Builder()
-					.withClassFileSource(retrySource)
-					.withOutputSink(retrySink)
-					.withOptions(retryOptions)
-					.build()
-					.analyse(Collections.singletonList(name));
+			SinkFactoryImpl retrySink = analyse(workspace, classInfo, retryOptions);
 			String retryDecompile = retrySink.getDecompilation();
 			if (retryDecompile != null && countFailures(retryDecompile) < countFailures(decompile)) {
 				decompile = retryDecompile;
 				sink = retrySink;
+				options = retryOptions;
 			}
 		}
-		var diagnostics = new ArrayList<DecompileDiagnostic>();
-		if (METHOD_FAILURE.matcher(decompile).find())
+		// Extending a do-loop may absorb an edge CFR originally emitted as a raw jump.
+		// Try it once on partial output and keep the retry only if it improves the emitted structure.
+		if (budget.allowsWholeClassRetry() && !Thread.currentThread().isInterrupted() && sink.getException() == null
+				&& !"false".equals(options.get("recover")) && !options.containsKey("aggressivedoextension")
+				&& UNSTRUCTURED_CODE.matcher(decompile).find() && UNSTRUCTURED_JUMP.matcher(decompile).find()) {
+			Map<String, String> retryOptions = new HashMap<>(options);
+			retryOptions.put("aggressivedoextension", "true");
+			SinkFactoryImpl retrySink = analyse(workspace, classInfo, retryOptions);
+			String retryDecompile = retrySink.getDecompilation();
+			if (retryDecompile != null && retrySink.getException() == null
+					&& sink.getMethodDiagnostics().containsAll(retrySink.getMethodDiagnostics())
+					&& countMatches(UNSTRUCTURED_JUMP, retryDecompile) < countMatches(UNSTRUCTURED_JUMP, decompile)
+					&& countMatches(PSEUDOCODE, retryDecompile) <= countMatches(PSEUDOCODE, decompile)
+					&& countMatches(UNSTRUCTURED_CODE, retryDecompile) <= countMatches(UNSTRUCTURED_CODE, decompile)
+					&& countMatches(METHOD_FAILURE, retryDecompile) <= countMatches(METHOD_FAILURE, decompile)) {
+				decompile = retryDecompile;
+				sink = retrySink;
+			}
+		}
+		var diagnostics = new ArrayList<>(sink.getMethodDiagnostics());
+		if (countFailures(decompile) > diagnostics.size())
 			diagnostics.add(new DecompileDiagnostic(null, "CFR could not reconstruct one or more method bodies.", null));
 		if (sink.getException() != null)
 			diagnostics.add(new DecompileDiagnostic(null, "CFR reported an error while producing source.", sink.getException()));
+		// Disabling CFR's option also shows raw control characters. Reveal only visible literals by default.
+		if (!options.containsKey("hideutf"))
+			decompile = CfrLiteralUnicode.reveal(decompile);
 		return new DecompileResult(filter(decompile), configHash).withDiagnostics(diagnostics);
 	}
 
+	private SinkFactoryImpl analyse(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo,
+	                                @Nonnull Map<String, String> options) {
+		String name = classInfo.getName();
+		ClassSource source = new ClassSource(workspace, classInfo, info -> nestedClassView(workspace, name, info));
+		SinkFactoryImpl sink = new SinkFactoryImpl();
+		OptionsImpl cfrOptions = new OptionsImpl(options);
+		DCCommonState state = new DCCommonState(cfrOptions, new ClassFileSourceWrapper(source));
+		// CFR's single-class driver discards summaries. Use its normal source dumper with a method-aware summary.
+		SinkDumperFactory dumpers = new SinkDumperFactory(sink, cfrOptions) {
+			@Override
+			public Dumper getNewTopLevelDumper(JavaTypeInstance type, SummaryDumper ignored,
+			                                   TypeUsageInformation usage, IllegalIdentifierDump identifiers) {
+				return super.getNewTopLevelDumper(type, sink.methodSummary(), usage, identifiers);
+			}
+		};
+		Main.doClass(state, name, false, dumpers);
+		return sink;
+	}
+
 	private static int countFailures(@Nonnull String source) {
-		Matcher matcher = METHOD_FAILURE.matcher(source);
+		return countMatches(METHOD_FAILURE, source) + countMatches(UNSTRUCTURED_CODE, source);
+	}
+
+	private static int countMatches(@Nonnull Pattern pattern, @Nonnull String source) {
+		Matcher matcher = pattern.matcher(source);
 		int count = 0;
 		while (matcher.find())
 			count++;

@@ -17,7 +17,7 @@ import java.util.Locale;
  * 		Where in the code the element is.
  * @param related
  * 		The other end of the element, when there is one. For example the class of the event an event handler
- * 		receives, or where a command executor is registered.
+ * 		receives, where a command executor is registered, or the manifest main class for a lifecycle callback.
  * @param detail
  * 		Extra information for display, such as an event handler's priority, or the API method a config path is
  * 		passed to.

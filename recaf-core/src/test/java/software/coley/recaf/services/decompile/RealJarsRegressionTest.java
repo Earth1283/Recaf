@@ -9,6 +9,7 @@ import software.coley.recaf.info.builder.FileInfoBuilder;
 import software.coley.recaf.info.builder.JvmClassInfoBuilder;
 import software.coley.recaf.services.analysis.bytecode.ObfuscationTechnologyDetector;
 import software.coley.recaf.services.analysis.bytecode.ObfuscatorFingerprinting;
+import software.coley.recaf.services.decompile.cfr.CfrConfig;
 import software.coley.recaf.services.decompile.cfr.CfrDecompiler;
 import software.coley.recaf.services.decompile.vineflower.VineflowerDecompiler;
 import software.coley.recaf.services.transform.BuiltinTransformationPresets;
@@ -18,6 +19,8 @@ import software.coley.recaf.services.transform.TransformationApplier;
 import software.coley.recaf.services.transform.TransformationApplierService;
 import software.coley.recaf.services.transform.TransformationManager;
 import software.coley.recaf.services.transform.TransformationParameters;
+import software.coley.recaf.services.workspace.BasicWorkspaceManager;
+import software.coley.recaf.services.workspace.WorkspaceManagerConfig;
 import software.coley.recaf.test.TestBase;
 import software.coley.recaf.util.ReflectUtil;
 import software.coley.recaf.workspace.model.BasicWorkspace;
@@ -173,6 +176,51 @@ class RealJarsRegressionTest extends TestBase {
 				"com/nickuc/antibot/\u03a0\u03b6\u03a3\u03a8\u03b1\u03a9\u03c8\u03bf\u03b7\u03b9\u03b7\u0393\u0393");
 		checked += checkCfrClean(cfr, "LiteBans.jar", null, "litebans/cv");
 		assumeTrue(checked > 0, "No matching fixtures in " + REAL_JARS);
+	}
+
+	@Test
+	void cfrRecoversUnstructuredLoopEdgesInAltarSmp() throws Exception {
+		CfrConfig baselineConfig = new CfrConfig();
+		baselineConfig.getAggressivedoextension().setValue(CfrConfig.TrooleanOption.FALSE);
+		CfrDecompiler baselineDecompiler = new CfrDecompiler(new BasicWorkspaceManager(new WorkspaceManagerConfig()), baselineConfig);
+		JvmDecompiler cfr = decompilerManager.getJvmDecompiler(CfrDecompiler.NAME);
+
+		int checked = 0;
+		for (String jarName : List.of("AltarSMP-v1.jar", "AltarSMP v2.8.1.jar", "AltarSMP v2.8.1-patched.jar")) {
+			Path jar = REAL_JARS.resolve(jarName);
+			if (!Files.isRegularFile(jar))
+				continue;
+			WorkspaceFileResource resource = loadJar(jar, null);
+			Workspace workspace = new BasicWorkspace(resource);
+			try {
+				JvmClassInfo cls = resource.getJvmClassBundle().get("pl/Main");
+				assertNotNull(cls, jarName);
+				DecompileResult baseline = decompilerManager.decompile(baselineDecompiler, workspace, cls).get(15, TimeUnit.SECONDS);
+				DecompileResult recovered = decompilerManager.decompile(cfr, workspace, cls).get(15, TimeUnit.SECONDS);
+				assertEquals(DecompileResult.ResultType.SUCCESS, baseline.getType(), jarName);
+				assertEquals(DecompileResult.ResultType.SUCCESS, recovered.getType(), jarName);
+
+				long originalJumps = countCfrRawJumps(baseline.getText());
+				assertTrue(originalJumps > 0, jarName);
+				assertEquals(originalJumps - 1, countCfrRawJumps(recovered.getText()), jarName);
+				assertFalse(recovered.getText().contains("This method has failed to decompile"), jarName);
+				assertTrue(recovered.getText().contains("Unable to fully structure code"), jarName);
+				List<DecompileDiagnostic.Method> affectedMethods = recovered.getDiagnostics().stream()
+						.map(DecompileDiagnostic::method)
+						.toList();
+				assertTrue(affectedMethods.contains(new DecompileDiagnostic.Method("pl/Main", "<clinit>", "()V")), jarName);
+				if (!jarName.equals("AltarSMP-v1.jar"))
+					assertTrue(affectedMethods.contains(new DecompileDiagnostic.Method("pl/Main", "onEnable", "()V")), jarName);
+				checked++;
+			} finally {
+				workspace.close();
+			}
+		}
+		assumeTrue(checked > 0, "No matching fixtures in " + REAL_JARS);
+	}
+
+	private static long countCfrRawJumps(String source) {
+		return source.lines().filter(line -> line.stripTrailing().matches(".*\\*\\* GOTO lbl\\d+")).count();
 	}
 
 	@Test

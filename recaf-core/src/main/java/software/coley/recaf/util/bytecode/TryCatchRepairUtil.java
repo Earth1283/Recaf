@@ -10,6 +10,7 @@ import org.objectweb.asm.tree.FrameNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LocalVariableAnnotationNode;
 import org.objectweb.asm.tree.LocalVariableNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -386,18 +387,10 @@ public final class TryCatchRepairUtil implements Opcodes {
 			}
 		}
 
-		Set<LabelNode> protectedLabels = Collections.newSetFromMap(new IdentityHashMap<>());
-		for (TryCatchBlockNode tcb : method.tryCatchBlocks) {
-			protectedLabels.add(tcb.start);
-			protectedLabels.add(tcb.end);
-			protectedLabels.add(tcb.handler);
-		}
-
-		// Compute kept real-instruction prefix sums to prune try-catch ranges that become empty.
 		int[] keptPrefix = new int[size + 1];
 		for (int i = 0; i < size; i++) {
 			AbstractInsnNode insn = array[i];
-			boolean keepReal = visited[i] && insn.getOpcode() >= 0 && insn.getOpcode() != NOP;
+			boolean keepReal = visited[i] && insn.getOpcode() >= 0;
 			keptPrefix[i + 1] = keptPrefix[i] + (keepReal ? 1 : 0);
 		}
 		method.tryCatchBlocks.removeIf(tcb -> {
@@ -405,7 +398,11 @@ public final class TryCatchRepairUtil implements Opcodes {
 			Integer e = indices.get(tcb.end);
 			return s == null || e == null || s >= e || keptPrefix[e] <= keptPrefix[s];
 		});
-		protectedLabels.clear();
+		Set<LabelNode> protectedLabels = Collections.newSetFromMap(new IdentityHashMap<>());
+		if (method.localVariables != null)
+			method.localVariables.removeIf(variable -> !retainLiveRange(variable.start, variable.end, indices, keptPrefix, protectedLabels));
+		retainLocalAnnotationRanges(method.visibleLocalVariableAnnotations, indices, keptPrefix, protectedLabels);
+		retainLocalAnnotationRanges(method.invisibleLocalVariableAnnotations, indices, keptPrefix, protectedLabels);
 		for (TryCatchBlockNode tcb : method.tryCatchBlocks) {
 			protectedLabels.add(tcb.start);
 			protectedLabels.add(tcb.end);
@@ -433,6 +430,36 @@ public final class TryCatchRepairUtil implements Opcodes {
 			}
 		}
 		return removedReal;
+	}
+
+	private static void retainLocalAnnotationRanges(@Nullable List<LocalVariableAnnotationNode> annotations,
+	                                                Map<AbstractInsnNode, Integer> indices, int[] keptPrefix,
+	                                                Set<LabelNode> protectedLabels) {
+		if (annotations == null)
+			return;
+		annotations.removeIf(annotation -> {
+			for (int i = annotation.start.size() - 1; i >= 0; i--) {
+				LabelNode start = annotation.start.get(i);
+				LabelNode end = annotation.end.get(i);
+				if (!retainLiveRange(start, end, indices, keptPrefix, protectedLabels)) {
+					annotation.start.remove(i);
+					annotation.end.remove(i);
+					annotation.index.remove(i);
+				}
+			}
+			return annotation.start.isEmpty();
+		});
+	}
+
+	private static boolean retainLiveRange(LabelNode start, LabelNode end, Map<AbstractInsnNode, Integer> indices,
+	                                       int[] keptPrefix, Set<LabelNode> protectedLabels) {
+		Integer from = indices.get(start);
+		Integer to = indices.get(end);
+		if (from == null || to == null || keptPrefix[from] >= keptPrefix[to])
+			return false;
+		protectedLabels.add(start);
+		protectedLabels.add(end);
+		return true;
 	}
 
 	private static void enqueue(int idx, int size, boolean[] visited, Deque<Integer> queue) {

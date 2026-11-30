@@ -22,6 +22,9 @@ import software.coley.recaf.info.JvmClassInfo;
 import software.coley.recaf.path.ClassPathNode;
 import software.coley.recaf.services.analysis.plugin.MinecraftPluginManifest;
 import software.coley.recaf.services.analysis.plugin.MinecraftPluginPlatform;
+import software.coley.recaf.services.analysis.plugin.PluginLifecycle;
+import software.coley.recaf.services.analysis.plugin.PluginLifecycle.Declaration;
+import software.coley.recaf.services.analysis.plugin.PluginLifecycle.Target;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.Accessor;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.AccessorKind;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.Behavior;
@@ -29,6 +32,7 @@ import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.Consta
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.FlowTarget;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.ValueFlow;
 import software.coley.recaf.workspace.model.Workspace;
+import software.coley.recaf.workspace.model.bundle.JvmClassBundle;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -58,8 +62,8 @@ import java.util.TreeMap;
  */
 public final class PluginIndexer implements Opcodes {
 	private static final Logger logger = Logging.get(PluginIndexer.class);
-	static final String JAVA_PLUGIN = "org/bukkit/plugin/java/JavaPlugin";
-	static final String BUNGEE_PLUGIN = "net/md_5/bungee/api/plugin/Plugin";
+	static final String JAVA_PLUGIN = PluginLifecycle.JAVA_PLUGIN;
+	static final String BUNGEE_PLUGIN = PluginLifecycle.BUNGEE_PLUGIN;
 	static final String BUKKIT_LISTENER = "org/bukkit/event/Listener";
 	static final String BUNGEE_LISTENER = "net/md_5/bungee/api/plugin/Listener";
 	static final String BUKKIT_EVENT = "org/bukkit/event/Event";
@@ -135,6 +139,7 @@ public final class PluginIndexer implements Opcodes {
 	private final List<MinecraftPluginManifest> manifests;
 	private final boolean skipShadedLibraries;
 	private final Map<String, ClassNode> classes = new TreeMap<>();
+	private final Set<String> manifestLifecycleClasses = new HashSet<>();
 	private final Map<String, Set<String>> supertypeCache = new HashMap<>();
 	private final Map<String, String> constantStrings = new HashMap<>();
 	private final Map<String, String> commandClassNames = new HashMap<>();
@@ -261,9 +266,10 @@ public final class PluginIndexer implements Opcodes {
 	private void indexManifests() {
 		for (MinecraftPluginManifest manifest : manifests) {
 			String pluginName = manifest.name();
-			Set<String> lifecycleMethods = manifest.platform() == MinecraftPluginPlatform.VELOCITY
-					? Set.of() : Set.of("onEnable", "onDisable", "onLoad");
-			addEntryClass(PluginElementKind.MAIN_CLASS, pluginName, manifest.mainClass(), lifecycleMethods);
+			String mainClass = manifest.mainClass();
+			addEntryClass(PluginElementKind.MAIN_CLASS, pluginName, mainClass, Set.of());
+			if (manifest.platform() != MinecraftPluginPlatform.VELOCITY && mainClass != null && classes.containsKey(mainClass))
+				indexLifecycle(mainClass, true);
 			addEntryClass(PluginElementKind.BOOTSTRAPPER, pluginName, manifest.bootstrapperClass(),
 					Set.of("bootstrap", "createPlugin"));
 			addEntryClass(PluginElementKind.LOADER, pluginName, manifest.loaderClass(), Set.of("classloader"));
@@ -285,6 +291,24 @@ public final class PluginIndexer implements Opcodes {
 						CodeLocation.ofMember(className, method.name, method.desc), null, null));
 	}
 
+	private void indexLifecycle(@Nonnull String className, boolean manifestMain) {
+		JvmClassBundle bundle = workspace.getPrimaryResource().getJvmClassBundle();
+		Declaration main = new Declaration(bundle, bundle.get(className));
+		List<Declaration> hierarchy = manifestMain
+				? PluginLifecycle.hierarchy(workspace.getPrimaryResource(), main)
+				: List.of(main);
+		if (manifestMain)
+			for (Declaration declaration : hierarchy)
+				manifestLifecycleClasses.add(declaration.owner().getName());
+		for (Target target : PluginLifecycle.methods(hierarchy)) {
+			String owner = target.declaration().owner().getName();
+			String method = target.method().getName();
+			CodeLocation related = manifestMain ? CodeLocation.ofClass(className) : null;
+			elements.add(new PluginElement(PluginElementKind.LIFECYCLE, method,
+					CodeLocation.ofMember(owner, method, target.method().getDescriptor()), related, null));
+		}
+	}
+
 	private boolean isManifestMain(@Nonnull String className) {
 		for (MinecraftPluginManifest manifest : manifests)
 			if (manifest.isMainClass(className))
@@ -300,8 +324,11 @@ public final class PluginIndexer implements Opcodes {
 		boolean isInterface = (node.access & ACC_INTERFACE) != 0;
 
 		// Main classes not named by a manifest, such as when the manifest is missing.
-		if (!isInterface && !isManifestMain(name) && (supers.contains(JAVA_PLUGIN) || supers.contains(BUNGEE_PLUGIN)))
-			addEntryClass(PluginElementKind.MAIN_CLASS, null, name, Set.of("onEnable", "onDisable", "onLoad"));
+		if (!isInterface && !isManifestMain(name) && !manifestLifecycleClasses.contains(name) &&
+				(supers.contains(JAVA_PLUGIN) || supers.contains(BUNGEE_PLUGIN))) {
+			addEntryClass(PluginElementKind.MAIN_CLASS, null, name, Set.of());
+			indexLifecycle(name, false);
+		}
 
 		// Roles from the API types a class extends or implements.
 		boolean hasHandlers = false;

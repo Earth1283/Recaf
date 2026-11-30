@@ -3,9 +3,16 @@ package software.coley.recaf.services.decompile.cfr;
 import jakarta.annotation.Nullable;
 import org.benf.cfr.reader.api.OutputSinkFactory;
 import org.benf.cfr.reader.api.SinkReturns;
+import org.benf.cfr.reader.bytecode.analysis.types.JavaTypeInstance;
+import org.benf.cfr.reader.entities.Method;
+import org.benf.cfr.reader.util.DecompilerComment;
+import org.benf.cfr.reader.util.output.NopSummaryDumper;
+import org.benf.cfr.reader.util.output.SummaryDumper;
 import org.slf4j.Logger;
 import software.coley.recaf.analytics.logging.Logging;
+import software.coley.recaf.services.decompile.DecompileDiagnostic;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 
@@ -16,8 +23,31 @@ import java.util.List;
  */
 public class SinkFactoryImpl implements OutputSinkFactory {
 	private static final Logger logger = Logging.get(SinkFactoryImpl.class);
+	private final List<DecompileDiagnostic> methodDiagnostics = new ArrayList<>();
 	private Throwable exception;
 	private String decompile;
+
+	SummaryDumper methodSummary() {
+		return new NopSummaryDumper() {
+			@Override
+			public void notifyError(JavaTypeInstance controllingType, Method method, String message) {
+				if (!DecompilerComment.UNABLE_TO_STRUCTURE.getSummaryMessage().equals(message)
+						&& !message.startsWith("Exception : "))
+					return;
+
+				String descriptor = method.getMethodPrototype().getOriginalDescriptor();
+				if (descriptor != null) {
+					String owner = method.getClassFile().getClassType().getRawName().replace('.', '/');
+					var target = new DecompileDiagnostic.Method(owner, method.getName(), descriptor);
+					methodDiagnostics.add(new DecompileDiagnostic(target, message, null));
+				}
+			}
+		};
+	}
+
+	List<DecompileDiagnostic> getMethodDiagnostics() {
+		return methodDiagnostics;
+	}
 
 	@Override
 	public List<SinkClass> getSupportedSinks(SinkType sinkType, Collection<SinkClass> collection) {

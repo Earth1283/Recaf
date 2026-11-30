@@ -6,10 +6,14 @@ import org.junit.jupiter.api.Test;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.tree.MethodNode;
 import software.coley.recaf.info.JvmClassInfo;
+import software.coley.recaf.services.decompile.cfr.CfrConfig;
+import software.coley.recaf.services.decompile.cfr.CfrDecompiler;
 import software.coley.recaf.services.decompile.cfr.SinkFactoryImpl;
 import software.coley.recaf.services.decompile.fallback.MethodBytecodeReport;
 import software.coley.recaf.services.decompile.vineflower.VineflowerConfig;
 import software.coley.recaf.services.decompile.vineflower.VineflowerDecompiler;
+import software.coley.recaf.services.workspace.BasicWorkspaceManager;
+import software.coley.recaf.services.workspace.WorkspaceManagerConfig;
 import software.coley.recaf.test.TestClassUtils;
 
 import java.util.List;
@@ -96,6 +100,23 @@ class DecompilerFailureTest {
 			public Exception getThrownException() { return failure; }
 		});
 		assertSame(failure, sink.getException());
+	}
+
+	@Test
+	void cfrIdentifiesTheMethodWhenAnalysisFails() {
+		JvmClassInfo broken = invalidStackClass();
+		var workspace = TestClassUtils.fromBundle(TestClassUtils.fromClasses(broken));
+		try {
+			var cfr = new CfrDecompiler(new BasicWorkspaceManager(new WorkspaceManagerConfig()), new CfrConfig());
+			DecompileResult result = cfr.decompile(workspace, broken);
+			assertEquals(DecompileResult.ResultType.SUCCESS, result.getType());
+			assertTrue(result.getText().contains("This method has failed to decompile"), result.getText());
+			var method = new DecompileDiagnostic.Method(broken.getName(), "broken", "()I");
+			assertEquals(1, result.getDiagnostics().size());
+			assertEquals(method, result.getDiagnostics().getFirst().method());
+		} finally {
+			workspace.close();
+		}
 	}
 
 	private static JvmClassInfo invalidStackClass() {

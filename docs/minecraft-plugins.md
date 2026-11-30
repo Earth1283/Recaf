@@ -182,6 +182,9 @@ Expanding or collapsing a group, and the selected entry, are kept when the outli
 - Type in the search field to filter. Every word must match, and matching covers the kind of entry, its key, and where
   it is, so `permission admin`, `PlayerJoin`, or `max-homes` all work.
 - Double-click an entry, or press Enter, to open the code. Right-click it for the usual class or method menu.
+- Bukkit, Paper and BungeeCord entry points include inherited lifecycle methods from the plugin JAR. If the manifest
+  main class is a thin loader, open `onLoad()`, `onEnable()` or `onDisable()` under that class to jump to the
+  superclass that declares the callback.
 - Entries such as *Registered in* and *Scheduled in* jump to the other end: where a listener is registered, or where a
   task is scheduled.
 - Commands and permissions that the manifest declares but the code never uses are listed as such.
@@ -361,6 +364,15 @@ its plugin from an address kept on a paste site and defines it in memory, and a 
 and runs it to build world packs. Both do what the finding says. Whether that is acceptable is your call.
 
 ## Decompiler view
+
+Select **Automatic** in the decompiler selector to try CFR first. When CFR fails or returns partial source, Recaf
+can try Vineflower and then Procyon if Procyon is configured to output Java. Recaf uses the first complete result.
+If no attempt returns complete source, Recaf keeps the first usable partial source and its diagnostics. When a
+class has an unusually large method and partial source is already available, Automatic keeps it without trying
+another engine. You can also select **Automatic** in **Decompile all classes**.
+
+With CFR's default Unicode setting, chat formatting codes such as `§` and messages such as `登录系统已启用`
+appear directly in string and character literals. Invisible formatting controls still appear as escapes.
 
 Decompiled plugin code can show what Recaf has learned about the plugin. Everything here only changes what the
 decompiler is given and what it prints. The classes in the workspace are never changed. The switches are in the

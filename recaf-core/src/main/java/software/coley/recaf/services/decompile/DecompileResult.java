@@ -19,6 +19,7 @@ public class DecompileResult {
 	private final ResultType type;
 	private final int configHash;
 	private final List<DecompileDiagnostic> diagnostics;
+	private final String decompilerName;
 
 	/**
 	 * Constructor for a successful decompilation.
@@ -30,7 +31,7 @@ public class DecompileResult {
 	 * 		Used to determine if cached value in {@link CachedDecompileProperty} is up-to-date with current config.
 	 */
 	public DecompileResult(@Nonnull String text, int configHash) {
-		this(text, null, ResultType.SUCCESS, configHash, List.of());
+		this(text, null, ResultType.SUCCESS, configHash, List.of(), null);
 	}
 
 	/**
@@ -43,7 +44,7 @@ public class DecompileResult {
 	 * 		Used to determine if cached value in {@link CachedDecompileProperty} is up-to-date with current config.
 	 */
 	public DecompileResult(@Nonnull Throwable exception, int configHash) {
-		this("// " + StringUtil.traceToString(exception).replace("\n", "\n// "), exception, ResultType.FAILURE, configHash, List.of());
+		this("// " + StringUtil.traceToString(exception).replace("\n", "\n// "), exception, ResultType.FAILURE, configHash, List.of(), null);
 	}
 
 	/**
@@ -54,7 +55,7 @@ public class DecompileResult {
 	 * 		Used to determine if cached value in {@link CachedDecompileProperty} is up-to-date with current config.
 	 */
 	public DecompileResult(int configHash) {
-		this(null, null, ResultType.SKIPPED, configHash, List.of());
+		this(null, null, ResultType.SKIPPED, configHash, List.of(), null);
 	}
 
 	/**
@@ -65,7 +66,7 @@ public class DecompileResult {
 	 * 		Decompiled text.
 	 */
 	public DecompileResult(@Nonnull String text) {
-		this(text, null, ResultType.SKIPPED, 0, List.of());
+		this(text, null, ResultType.SKIPPED, 0, List.of(), null);
 	}
 
 	/**
@@ -81,13 +82,17 @@ public class DecompileResult {
 	 * 		Hash of config used to decompile the code.
 	 * @param diagnostics
 	 * 		Problems reported by the decompiler.
+	 * @param decompilerName
+	 * 		Producing engine, when selected by a composite decompiler.
 	 */
-	private DecompileResult(String text, Throwable exception, ResultType type, int configHash, List<DecompileDiagnostic> diagnostics) {
+	private DecompileResult(String text, Throwable exception, ResultType type, int configHash,
+	                        List<DecompileDiagnostic> diagnostics, String decompilerName) {
 		this.text = text;
 		this.exception = exception;
 		this.type = type;
 		this.configHash = configHash;
 		this.diagnostics = diagnostics;
+		this.decompilerName = decompilerName;
 	}
 
 	/**
@@ -98,7 +103,7 @@ public class DecompileResult {
 	 */
 	@Nonnull
 	public DecompileResult withText(@Nonnull String text) {
-		return new DecompileResult(text, exception, type, configHash, diagnostics);
+		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName);
 	}
 
 	/**
@@ -111,7 +116,7 @@ public class DecompileResult {
 	DecompileResult withConfigHash(int configHash) {
 		if (this.configHash == configHash)
 			return this;
-		return new DecompileResult(text, exception, type, configHash, diagnostics);
+		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName);
 	}
 
 	/**
@@ -124,7 +129,20 @@ public class DecompileResult {
 	public DecompileResult withDiagnostics(@Nonnull List<DecompileDiagnostic> diagnostics) {
 		if (this.diagnostics.isEmpty() && diagnostics.isEmpty())
 			return this;
-		return new DecompileResult(text, exception, type, configHash, List.copyOf(diagnostics));
+		return new DecompileResult(text, exception, type, configHash, List.copyOf(diagnostics), decompilerName);
+	}
+
+	@Nonnull
+	DecompileResult withDecompilerName(@Nonnull String decompilerName) {
+		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName);
+	}
+
+	/**
+	 * @return Engine selected by a composite decompiler, or {@code null} when the requested engine was used directly.
+	 */
+	@Nullable
+	public String getDecompilerName() {
+		return decompilerName;
 	}
 
 	/**
@@ -180,6 +198,7 @@ public class DecompileResult {
 		if (!Objects.equals(text, that.text)) return false;
 		if (!Objects.equals(exception, that.exception)) return false;
 		if (!diagnostics.equals(that.diagnostics)) return false;
+		if (!Objects.equals(decompilerName, that.decompilerName)) return false;
 		return type == that.type;
 	}
 
@@ -190,6 +209,7 @@ public class DecompileResult {
 		result = 31 * result + type.hashCode();
 		result = 31 * result + configHash;
 		result = 31 * result + diagnostics.hashCode();
+		result = 31 * result + Objects.hashCode(decompilerName);
 		return result;
 	}
 

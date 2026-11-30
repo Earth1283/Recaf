@@ -281,9 +281,11 @@ public class PluginNavigatorPane extends BorderPane implements Navigable {
 				String className = entry.location().className();
 				List<NavItem> leaves = new ArrayList<>();
 				leaves.add(NavItem.code(entry.location().display(), null, entry));
-				for (PluginElement lifecycle : index.ofKind(PluginElementKind.LIFECYCLE))
-					if (lifecycle.location().className().equals(className))
+				for (PluginElement lifecycle : index.ofKind(PluginElementKind.LIFECYCLE)) {
+					CodeLocation entryClass = lifecycle.related() != null ? lifecycle.related() : lifecycle.location();
+					if (entryClass.className().equals(className))
 						leaves.add(NavItem.code(lifecycle.location().display(), null, lifecycle));
+				}
 				entries.add(new Group(NavItem.group(PluginElementDisplay.kindName(kind), entry.key(),
 						PluginElementDisplay.icon(kind)), leaves, kind.name() + '\0' + entry.location()));
 			}

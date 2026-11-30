@@ -4,7 +4,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Label;
+import org.objectweb.asm.TypeReference;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -18,6 +21,7 @@ import software.coley.recaf.util.bytecode.TryCatchRepairUtil;
 import software.coley.recaf.workspace.model.Workspace;
 
 import java.lang.reflect.Field;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -110,6 +114,48 @@ class DecompilerBytecodeRepairTest extends TestBase {
 		assertFalse(cfrRes.getText().contains("throw a("), () -> "Unexpected rethrow call in CFR output:\n" + cfrRes.getText());
 		assertTrue(cfrRes.getText().contains("? 1 : 2") || cfrRes.getText().contains("return 1"),
 				() -> "Expected simplified compute method in CFR output:\n" + cfrRes.getText());
+	}
+
+	@Test
+	void preservesLiveLocalTypeAnnotationRangesWhenPruningAHandler() {
+		JvmClassInfo cls = TestClassUtils.createClass("demo/AnnotatedRanges", node -> {
+			MethodNode method = new MethodNode(ACC_PUBLIC | ACC_STATIC, "read", "(Ljava/lang/String;)I", null, null);
+			Label start = new Label(), annotated = new Label(), handler = new Label(), end = new Label();
+			method.visitTryCatchBlock(start, handler, handler, "java/lang/RuntimeException");
+			method.visitLabel(start);
+			method.visitVarInsn(ALOAD, 0);
+			method.visitLabel(annotated);
+			method.visitMethodInsn(INVOKEVIRTUAL, "java/lang/String", "length", "()I", false);
+			method.visitInsn(IRETURN);
+			method.visitLabel(handler);
+			method.visitInsn(ATHROW);
+			method.visitLabel(end);
+			method.visitLocalVariable("text", "Ljava/lang/String;", null, start, handler, 0);
+			method.visitLocalVariable("dead", "Ljava/lang/Throwable;", null, handler, end, 0);
+			int local = TypeReference.newTypeReference(TypeReference.LOCAL_VARIABLE).getValue();
+			for (boolean visible : new boolean[]{true, false}) {
+				method.visitLocalVariableAnnotation(local, null, new Label[]{annotated, handler},
+						new Label[]{handler, end}, new int[]{0, 0}, "Ldemo/Marker;", visible).visitEnd();
+			}
+			method.visitMaxs(1, 1);
+			node.methods.add(method);
+		});
+		ClassNode repaired = new ClassNode();
+		cls.getClassReader().accept(repaired, 0);
+		assertTrue(TryCatchRepairUtil.repairTryCatches(repaired));
+		ClassWriter writer = new ClassWriter(0);
+		repaired.accept(writer);
+		ClassNode reread = new ClassNode();
+		new ClassReader(writer.toByteArray()).accept(reread, 0);
+		MethodNode method = reread.methods.stream().filter(m -> m.name.equals("read")).findFirst().orElseThrow();
+		assertTrue(method.tryCatchBlocks.isEmpty());
+		assertEquals(List.of("text"), method.localVariables.stream().map(variable -> variable.name).toList());
+		for (var annotation : List.of(method.visibleLocalVariableAnnotations.getFirst(),
+				method.invisibleLocalVariableAnnotations.getFirst())) {
+			assertEquals(List.of(0), annotation.index);
+			assertEquals(INVOKEVIRTUAL, annotation.start.getFirst().getNext().getOpcode());
+			assertEquals(IRETURN, annotation.end.getFirst().getPrevious().getOpcode());
+		}
 	}
 
 	@Test

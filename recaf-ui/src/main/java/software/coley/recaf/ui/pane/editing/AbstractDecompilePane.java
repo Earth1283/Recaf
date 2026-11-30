@@ -41,6 +41,7 @@ import software.coley.recaf.services.decompile.DecompileResult;
 import software.coley.recaf.services.decompile.DecompilerManager;
 import software.coley.recaf.services.decompile.JvmDecompiler;
 import software.coley.recaf.services.decompile.NoopJvmDecompiler;
+import software.coley.recaf.services.decompile.cfr.CfrDecompiler;
 import software.coley.recaf.services.decompile.fallback.FallbackDecompiler;
 import software.coley.recaf.services.info.association.FileTypeSyntaxAssociationService;
 import software.coley.recaf.services.mapping.MappingResults;
@@ -474,8 +475,14 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 						area.getUndoManager().forgetHistory();
 					}
 
+					String backendName = result.getDecompilerName();
 					if (hasIssues)
 						showFailureView(classInfo, workspace, selectedDecompiler, result, partial);
+					else if (result.getType() == DecompileResult.ResultType.SUCCESS && backendName != null && !CfrDecompiler.NAME.equals(backendName)) {
+						Label status = new BoundLabel(Lang.format("java.decompile-inspection.recovered", backendName));
+						status.setPadding(new Insets(6, 8, 6, 8));
+						setTop(status);
+					}
 				}, FxThreadUtil.executor());
 	}
 
@@ -499,7 +506,9 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 		String prefix = "java.decompile-inspection.";
 		String messageKey = partial ? prefix + "partial" : result.getException() instanceof TimeoutException
 				? prefix + "timeout" : "java.decompile-failure.brief";
-		Label message = new BoundLabel(Lang.getBinding(messageKey));
+		String backendName = result.getDecompilerName();
+		Label message = new BoundLabel(partial && backendName != null ? Lang.format(prefix + "partial-engine", backendName)
+				: Lang.getBinding(messageKey));
 		message.getStyleClass().add(Styles.WARNING);
 		message.setWrapText(true);
 		HBox banner = new HBox(8, message);
@@ -557,7 +566,9 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 
 	private void openFailurePane(JvmClassInfo info, Workspace workspace, JvmDecompiler selectedDecompiler, DecompileResult result) {
 		if (failurePane == null) {
-			failurePane = new DecompileFailurePane(info, workspace, selectedDecompiler, result);
+			String backendName = result.getDecompilerName();
+			JvmDecompiler backend = backendName == null ? null : decompilerManager.getJvmDecompiler(backendName);
+			failurePane = new DecompileFailurePane(info, workspace, Objects.requireNonNullElse(backend, selectedDecompiler), result);
 			failurePane.managedProperty().bind(failurePane.visibleProperty());
 			// Leave the editor's tool controls accessible along the bottom.
 			failurePane.setPadding(new Insets(0, 0, 36, 0));

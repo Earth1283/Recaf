@@ -17,11 +17,14 @@ import software.coley.recaf.info.AndroidClassInfo;
 import software.coley.recaf.info.JvmClassInfo;
 import software.coley.recaf.info.properties.builtin.CachedDecompileProperty;
 import software.coley.recaf.services.Service;
+import software.coley.recaf.services.decompile.cfr.CfrDecompiler;
 import software.coley.recaf.services.decompile.filter.AstAnalysisModeOutputFilter;
 import software.coley.recaf.services.decompile.filter.ConstantDefinitionRemovingOutputFilter;
 import software.coley.recaf.services.decompile.filter.DecompilerBytecodeRepairFilter;
 import software.coley.recaf.services.decompile.filter.JvmBytecodeFilter;
 import software.coley.recaf.services.decompile.filter.OutputTextFilter;
+import software.coley.recaf.services.decompile.procyon.ProcyonDecompiler;
+import software.coley.recaf.services.decompile.vineflower.VineflowerDecompiler;
 import software.coley.recaf.util.threading.ThreadPoolFactory;
 import software.coley.recaf.util.visitors.BogusNameRemovingVisitor;
 import software.coley.recaf.util.visitors.ClassHollowingVisitor;
@@ -103,6 +106,13 @@ public class DecompilerManager implements Service {
 				register(androidDecompiler);
 			}
 		}
+		// Keep the existing default when the Automatic selection is added.
+		JvmDecompiler defaultJvm = jvmDecompilers.isEmpty() ? NO_OP_JVM : jvmDecompilers.values().iterator().next();
+		JvmDecompiler cfr = jvmDecompilers.get(CfrDecompiler.NAME);
+		JvmDecompiler vineflower = jvmDecompilers.get(VineflowerDecompiler.NAME);
+		if (cfr != null && vineflower != null)
+			register(new AutomaticJvmDecompiler(cfr, vineflower,
+					jvmDecompilers.get(ProcyonDecompiler.NAME)));
 
 		ObservableString preferredJvmDecompiler = config.getPreferredJvmDecompiler();
 		ObservableString preferredAndroidDecompiler = config.getPreferredAndroidDecompiler();
@@ -114,11 +124,8 @@ public class DecompilerManager implements Service {
 				.mapObject(key -> androidDecompilers.getOrDefault(key == null ? "" : key, NO_OP_ANDROID));
 
 		// Select first item if no value is present
-		if (preferredJvmDecompiler.getValue() == null) {
-			JvmDecompiler decompiler = jvmDecompilers.isEmpty() ?
-					NO_OP_JVM : jvmDecompilers.values().iterator().next();
-			preferredJvmDecompiler.setValue(decompiler.getName());
-		}
+		if (preferredJvmDecompiler.getValue() == null)
+			preferredJvmDecompiler.setValue(defaultJvm.getName());
 		if (preferredAndroidDecompiler.getValue() == null) {
 			AndroidDecompiler decompiler = androidDecompilers.isEmpty() ?
 					NO_OP_ANDROID : androidDecompilers.values().iterator().next();
@@ -262,7 +269,7 @@ public class DecompilerManager implements Service {
 			result = result.withText(decompilation);
 		}
 		result = result.withConfigHash(effectiveHash);
-		if (doCache)
+		if (doCache && !Thread.currentThread().isInterrupted())
 			CachedDecompileProperty.set(classInfo, decompiler, result);
 		return result;
 	}

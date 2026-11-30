@@ -24,6 +24,7 @@ import software.coley.recaf.services.decompile.DecompileDiagnostic;
 import software.coley.recaf.services.decompile.DecompileResult;
 import software.coley.recaf.services.decompile.DecompilerManager;
 import software.coley.recaf.services.decompile.JvmDecompiler;
+import software.coley.recaf.services.decompile.cfr.CfrDecompiler;
 import software.coley.recaf.services.workspace.WorkspaceManager;
 import software.coley.recaf.ui.config.RecentFilesConfig;
 import software.coley.recaf.ui.control.ActionButton;
@@ -282,6 +283,9 @@ public class DecompileAllPopup extends RecafStage {
 
 			write(entryName, result.getText());
 			written++;
+			String backendName = result.getDecompilerName();
+			if (backendName != null && !CfrDecompiler.NAME.equals(backendName))
+				report.append(name).append(" was exported using ").append(backendName).append(".\n");
 			if (!result.getDiagnostics().isEmpty()) {
 				withDiagnostics++;
 				report.append(name).append(" was exported with diagnostics:\n");

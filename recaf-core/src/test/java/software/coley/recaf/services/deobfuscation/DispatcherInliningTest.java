@@ -24,9 +24,7 @@ class DispatcherInliningTest extends TransformerTestBase {
 				        ldc -801258686
 				        goto Dispatch
 				    Done:
-				        ldc Ljava/lang/Object;
-				        invokestatic java/lang/System.identityHashCode (Ljava/lang/Object;)I
-				        pop
+				        invokestatic java/lang/Thread.yield ()V
 				        bipush 42
 				        ireturn
 				    First:
@@ -65,7 +63,7 @@ class DispatcherInliningTest extends TransformerTestBase {
 		assertEquals(42, invokeStatic(CLASS_NAME, "example", CLASS_NAME));
 		String output = disassemble(false);
 		assertFalse(output.contains("switch"), output);
-		assertTrue(output.contains("System.identityHashCode"), output);
+		assertTrue(output.contains("Thread.yield"), output);
 	}
 
 	@ParameterizedTest

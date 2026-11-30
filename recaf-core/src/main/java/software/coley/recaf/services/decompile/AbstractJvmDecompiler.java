@@ -9,6 +9,7 @@ import software.coley.recaf.workspace.model.Workspace;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiFunction;
 
 /**
  * Basic setup for {@link JvmDecompiler}.
@@ -87,11 +88,28 @@ public abstract class AbstractJvmDecompiler extends AbstractDecompiler implement
 	@Nonnull
 	@Override
 	public final DecompileResult decompile(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo) {
+		return decompileWith(workspace, classInfo, this::decompileInternal);
+	}
+
+	/**
+	 * Runs a decompilation with the same input and output filters as {@link #decompile(Workspace, JvmClassInfo)}.
+	 *
+	 * @param workspace
+	 * 		Workspace to pull data from.
+	 * @param classInfo
+	 * 		Class to decompile.
+	 * @param operation
+	 * 		Decompilation to run on filtered input.
+	 * @return Decompilation result.
+	 */
+	@Nonnull
+	protected final DecompileResult decompileWith(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo,
+	                                               @Nonnull BiFunction<Workspace, JvmClassInfo, DecompileResult> operation) {
 		// Get bytecode and run through filters.
 		JvmClassInfo filteredBytecode = JvmBytecodeFilter.applyFilters(workspace, classInfo, bytecodeFilters);
 
 		// Pass to implementation.
-		DecompileResult result = decompileInternal(workspace, filteredBytecode);
+		DecompileResult result = operation.apply(workspace, filteredBytecode);
 
 		// Adapt output decompilation if output filters are registered.
 		if (result.getType() == DecompileResult.ResultType.SUCCESS && result.getText() != null && !textFilters.isEmpty()) {

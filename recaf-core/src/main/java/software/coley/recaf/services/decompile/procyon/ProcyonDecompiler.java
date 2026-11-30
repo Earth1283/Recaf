@@ -15,6 +15,7 @@ import com.strobel.assembler.metadata.TypeReference;
 import com.strobel.decompiler.DecompilationOptions;
 import com.strobel.decompiler.DecompilerSettings;
 import com.strobel.decompiler.PlainTextOutput;
+import com.strobel.decompiler.ast.AstCode;
 import com.strobel.decompiler.languages.Language;
 import com.strobel.decompiler.languages.Languages;
 import jakarta.annotation.Nonnull;
@@ -29,8 +30,8 @@ import software.coley.recaf.workspace.model.Workspace;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Pattern;
 
 /**
  * Procyon decompiler implementation.
@@ -40,7 +41,6 @@ import java.util.regex.Pattern;
 @ApplicationScoped
 public class ProcyonDecompiler extends AbstractJvmDecompiler {
 	public static final String NAME = "Procyon";
-	private static final Pattern METHOD_FAILURE = Pattern.compile("(?m)^\\h*// This method could not be decompiled\\.\\h*$");
 	private final ProcyonConfig config;
 
 	/**
@@ -72,28 +72,84 @@ public class ProcyonDecompiler extends AbstractJvmDecompiler {
 	@Nonnull
 	@Override
 	protected DecompileResult decompileInternal(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo) {
+		return decompileType(workspace, classInfo, config.toSettings());
+	}
+
+	@Nonnull
+	@Override
+	public DecompileResult decompileJava(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo) {
+		DecompilerSettings settings = config.toSettings();
+		if (settings.getLanguage() != Languages.java())
+			return new DecompileResult(config.getHash());
+		return decompileWith(workspace, classInfo, (ws, info) -> decompileType(ws, info, settings));
+	}
+
+	@Nonnull
+	private DecompileResult decompileType(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo,
+	                                     @Nonnull DecompilerSettings settings) {
 		String name = classInfo.getName();
 		byte[] bytecode = classInfo.getBytecode();
 		ITypeLoader loader = new CompositeTypeLoader(
 				new TargetedTypeLoader(name, bytecode),
 				new WorkspaceTypeLoader(workspace, info -> nestedClassView(workspace, name, info))
 		);
-		DecompilerSettings settings = config.toSettings();
 		settings.setTypeLoader(loader);
 		MetadataSystem system = new MetadataSystem(loader);
 		TypeReference ref = system.lookupType(name);
 		DecompilationOptions decompilationOptions = new DecompilationOptions();
 		decompilationOptions.setSettings(settings);
 		StringWriter writer = new StringWriter();
-		settings.getLanguage().decompileType(ref.resolve(), new PlainTextOutput(writer), decompilationOptions);
+		JavaDiagnosticOutput javaOutput = settings.getLanguage() == Languages.java() ? new JavaDiagnosticOutput(writer) : null;
+		settings.getLanguage().decompileType(ref.resolve(), javaOutput == null ? new PlainTextOutput(writer) : javaOutput, decompilationOptions);
 		String decompile = writer.toString();
 		int configHash = getConfig().getHash();
 		if (decompile.isBlank())
 			return new DecompileResult(new IllegalStateException("Missing decompilation output"), configHash);
 		DecompileResult result = new DecompileResult(decompile, configHash);
-		if (METHOD_FAILURE.matcher(decompile).find())
-			result = result.withDiagnostics(List.of(new DecompileDiagnostic(null, "Procyon could not reconstruct one or more method bodies.", null)));
+		if (javaOutput != null)
+			result = result.withDiagnostics(javaOutput.diagnostics());
 		return result;
+	}
+
+	private static final class JavaDiagnosticOutput extends PlainTextOutput {
+		private boolean failedMethod;
+		private boolean hasGoto;
+		private boolean hasInlinedBytecode;
+
+		private JavaDiagnosticOutput(StringWriter writer) {
+			super(writer);
+		}
+
+		@Override
+		public void writeKeyword(String keyword) {
+			// JavaOutputVisitor emits an unreconstructed GotoStatement as a keyword.
+			hasGoto |= "goto".equals(keyword);
+			super.writeKeyword(keyword);
+		}
+
+		@Override
+		public void writeReference(String text, Object reference) {
+			// JavaOutputVisitor emits InlinedBytecodeExpression references with an AstCode target.
+			hasInlinedBytecode |= reference instanceof AstCode;
+			super.writeReference(text, reference);
+		}
+
+		@Override
+		public void writeComment(String text) {
+			failedMethod |= "This method could not be decompiled.".equals(text.strip());
+			super.writeComment(text);
+		}
+
+		private List<DecompileDiagnostic> diagnostics() {
+			List<DecompileDiagnostic> diagnostics = new ArrayList<>(3);
+			if (failedMethod)
+				diagnostics.add(new DecompileDiagnostic(null, "Procyon could not reconstruct one or more method bodies.", null));
+			if (hasGoto)
+				diagnostics.add(new DecompileDiagnostic(null, "Procyon left goto statements in the Java output.", null));
+			if (hasInlinedBytecode)
+				diagnostics.add(new DecompileDiagnostic(null, "Procyon left bytecode instructions in the Java output.", null));
+			return diagnostics;
+		}
 	}
 
 	/**

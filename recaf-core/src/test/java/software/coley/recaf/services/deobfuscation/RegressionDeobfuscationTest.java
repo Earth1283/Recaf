@@ -2,7 +2,6 @@ package software.coley.recaf.services.deobfuscation;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.DisabledIfEnvironmentVariable;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
@@ -1849,26 +1848,23 @@ public class RegressionDeobfuscationTest extends TransformerTestBase {
 				"The reachable initializer call must be replaced with its exact value");
 	}
 
-	/**
-	 * Ensures the const-folder doesn't take too long to run.
-	 */
 	@Test
-	@Timeout(value = 10)
-	@DisabledIfEnvironmentVariable(named = "GITHUB_ACTIONS", matches = "true")
-	void constFolderDoesNotCatestrophicallyBacktrack() {
-		String asm = """
-				.method public static example (I)I {
-					parameters: { foo },
-				    code: {
-				    A:
-				        iload foo
-				\0
-				        ireturn
-				    E:
-				    }
-				}
-				""".replace("\0", "        iconst_1\n        iadd\n".repeat(20_000));
-		validateNoTransformation(asm, List.of(OpaqueConstantFoldingTransformer.class));
+	@Timeout(10)
+	void constFolderDoesNotCatestrophicallyBacktrack() throws Exception {
+		putClass(CLASS_NAME, node -> {
+			MethodNode method = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "example", "(I)I", null, null);
+			method.visitVarInsn(Opcodes.ILOAD, 0);
+			for (int i = 0; i < 20_000; i++) {
+				method.visitInsn(Opcodes.ICONST_1);
+				method.visitInsn(Opcodes.IADD);
+			}
+			method.visitInsn(Opcodes.IRETURN);
+			method.visitMaxs(2, 1);
+			node.methods.add(method);
+		});
+		var result = newApplier().transformJvm(List.of(OpaqueConstantFoldingTransformer.class));
+		assertTrue(result.getTransformerFailures().isEmpty());
+		assertTrue(result.getTransformedClasses().isEmpty());
 	}
 
 	/**

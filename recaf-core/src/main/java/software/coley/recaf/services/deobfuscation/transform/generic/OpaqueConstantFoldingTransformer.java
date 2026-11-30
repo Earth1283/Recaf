@@ -470,6 +470,12 @@ public class OpaqueConstantFoldingTransformer implements JvmClassTransformer {
 				continue;
 			}
 
+			// An unknown result can only be recovered by re-evaluating across a label's merged frame.
+			// Otherwise, only an identity operand can make this a folding candidate.
+			if (!resultValue.hasKnownValue() && (isReturn || !isLabel(nextInstruction))
+					&& findRedundantOperand(opcode, frame) == null)
+				continue;
+
 			// Walk backwards from this point and try and find a sequence of instructions that
 			// will create the expected stack state we see for this operation instruction.
 			boolean validSequence = true;
@@ -1296,9 +1302,28 @@ public class OpaqueConstantFoldingTransformer implements JvmClassTransformer {
 		if (foldRedundantStringToString(instructions, instruction, frame))
 			return true;
 
+		int opcode = instruction.getOpcode();
+		RedundantOperand redundantOperand = findRedundantOperand(opcode, frame);
+		if (redundantOperand == null)
+			return false;
+
+		BinaryOperationArguments arguments = getBinaryOperationArguments(instruction.getPrevious(), opcode);
+		if (arguments == null)
+			return false;
+
+		Argument redundantArgument = redundantOperand == RedundantOperand.RIGHT ? arguments.argument2() : arguments.argument1();
+		instructions.set(instruction, new InsnNode(NOP));
+		instructions.set(redundantArgument.insn(), new InsnNode(NOP));
+		for (AbstractInsnNode intermediate : redundantArgument.intermediates())
+			instructions.set(intermediate, new InsnNode(NOP));
+		return true;
+	}
+
+	@Nullable
+	private static RedundantOperand findRedundantOperand(int opcode, @Nonnull Frame<ReValue> frame) {
 		// Skip if this isn't an operation we can support
 		if (frame.getStackSize() < 2)
-			return false;
+			return null;
 
 		// We don't know the result of the operation. But if it is something we know is redundant
 		// we will want to remove it anyways. For instance:
@@ -1311,9 +1336,6 @@ public class OpaqueConstantFoldingTransformer implements JvmClassTransformer {
 		//  x << 0 = x
 		//  x >> 0 = x
 		//  x >>> 0 = x
-		ReValue top = frame.getStack(frame.getStackSize() - 1);
-		ReValue topM1 = frame.getStack(frame.getStackSize() - 2);
-		int opcode = instruction.getOpcode();
 		int targetValue = switch (opcode) {
 			case IAND, LAND -> -1;
 			case IMUL, FMUL, DMUL, LMUL,
@@ -1327,7 +1349,7 @@ public class OpaqueConstantFoldingTransformer implements JvmClassTransformer {
 
 		// Skip if not an operation we can simplify.
 		if (targetValue == 25565)
-			return false;
+			return null;
 
 		// Division and shifts only have an identity on the right operand.
 		boolean rightOperandOnlyIdentity = switch (opcode) {
@@ -1336,34 +1358,15 @@ public class OpaqueConstantFoldingTransformer implements JvmClassTransformer {
 			default -> false;
 		};
 
-		if (ReValue.isPrimitiveEqualTo(top, targetValue)) {
-			// Scan for the instructions that provide the argument values for the current instruction/binary operation.
-			// - Start with the instruction before this one as a potential provider for the 2nd argument (right value in an operation)
-			BinaryOperationArguments arguments = getBinaryOperationArguments(instruction.getPrevious(), opcode);
-			if (arguments == null)
-				return false;
+		if (ReValue.isPrimitiveEqualTo(frame.getStack(frame.getStackSize() - 1), targetValue))
+			return RedundantOperand.RIGHT;
+		if (!rightOperandOnlyIdentity && ReValue.isPrimitiveEqualTo(frame.getStack(frame.getStackSize() - 2), targetValue))
+			return RedundantOperand.LEFT;
+		return null;
+	}
 
-			// Remove redundant operation + top/right value provider.
-			instructions.set(instruction, new InsnNode(NOP));
-			instructions.set(arguments.argument2().insn(), new InsnNode(NOP));
-			for (AbstractInsnNode intermediate : arguments.argument2().intermediates())
-				instructions.set(intermediate, new InsnNode(NOP));
-			return true;
-		} else if (!rightOperandOnlyIdentity && ReValue.isPrimitiveEqualTo(topM1, targetValue)) {
-			// Scan for the instructions that provide the argument values for the current instruction/binary operation.
-			// - Start with the instruction before this one as a potential provider for the 2nd argument (right value in an operation)
-			BinaryOperationArguments arguments = getBinaryOperationArguments(instruction.getPrevious(), opcode);
-			if (arguments == null)
-				return false;
-
-			// Remove redundant operation + top-1/left value provider.
-			instructions.set(instruction, new InsnNode(NOP));
-			instructions.set(arguments.argument1().insn(), new InsnNode(NOP));
-			for (AbstractInsnNode intermediate : arguments.argument1().intermediates())
-				instructions.set(intermediate, new InsnNode(NOP));
-			return true;
-		}
-		return false;
+	private enum RedundantOperand {
+		LEFT, RIGHT
 	}
 
 	/**

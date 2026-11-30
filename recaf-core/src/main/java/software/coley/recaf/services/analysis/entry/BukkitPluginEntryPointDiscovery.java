@@ -3,17 +3,14 @@ package software.coley.recaf.services.analysis.entry;
 import jakarta.annotation.Nonnull;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import software.coley.recaf.info.member.MethodMember;
-import software.coley.recaf.path.ClassPathNode;
-import software.coley.recaf.path.PathNodes;
 import software.coley.recaf.services.analysis.plugin.MinecraftPluginAnalysisService;
 import software.coley.recaf.services.analysis.plugin.MinecraftPluginPlatform;
+import software.coley.recaf.services.analysis.plugin.PluginLifecycle;
 import software.coley.recaf.services.inheritance.InheritanceGraph;
 import software.coley.recaf.services.inheritance.InheritanceGraphService;
 import software.coley.recaf.workspace.model.Workspace;
 import software.coley.recaf.workspace.model.resource.WorkspaceResource;
 
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -51,43 +48,8 @@ public class BukkitPluginEntryPointDiscovery implements EntryPointDiscovery {
 	public List<EntryPoint> findEntryPoints(@Nonnull Workspace workspace, @Nonnull WorkspaceResource resource) {
 		InheritanceGraph graph = inheritanceGraphService.getOrCreateInheritanceGraph(workspace);
 		Set<String> manifestMainClasses = findManifestMainClasses(workspace, resource);
-		List<EntryPoint> entries = new ArrayList<>();
-		resource.jvmAllClassBundleStream().forEach(bundle -> bundle.forEach(cls -> {
-			String className = cls.getName();
-			boolean isManifestMain = manifestMainClasses.contains(className);
-			ClassPathNode classPath = null;
-			Boolean isPlugin = isManifestMain ? Boolean.TRUE : null;
-			boolean foundLifecycleMethod = false;
-			for (MethodMember method : cls.getMethods()) {
-				// Must be a plugin load, enable, or disable method name.
-				String methodName = method.getName();
-				if (!methodName.equals("onEnable") && !methodName.equals("onLoad") && !methodName.equals("onDisable"))
-					continue;
-
-				// Lazily check if this class is a plugin subtype.
-				if (isPlugin == null)
-					isPlugin = isPlugin(graph, className);
-
-				// Skip methods if the class is not a valid plugin.
-				if (!isPlugin)
-					continue;
-
-				// Add the entry point.
-				if (classPath == null)
-					classPath = PathNodes.classPath(workspace, resource, bundle, cls);
-				entries.add(new EntryPoint(kind(), classPath, classPath.child(method)));
-				foundLifecycleMethod = true;
-			}
-
-			// The manifest says this is the main class, but it has no lifecycle methods of its own.
-			// Still point to the class since the manifest is how the server will find it.
-			if (isManifestMain && !foundLifecycleMethod) {
-				if (classPath == null)
-					classPath = PathNodes.classPath(workspace, resource, bundle, cls);
-				entries.add(new EntryPoint(kind(), classPath, null));
-			}
-		}));
-		return entries;
+		return PluginLifecycleEntryPoints.discover(workspace, resource, graph, kind(), PluginLifecycle.JAVA_PLUGIN,
+				manifestMainClasses);
 	}
 
 	@Nonnull
@@ -100,9 +62,5 @@ public class BukkitPluginEntryPointDiscovery implements EntryPointDiscovery {
 				mainClasses.add(mainClass);
 		});
 		return mainClasses;
-	}
-
-	private static boolean isPlugin(@Nonnull InheritanceGraph graph, @Nonnull String className) {
-		return graph.isAssignableFrom("org/bukkit/plugin/java/JavaPlugin", className);
 	}
 }

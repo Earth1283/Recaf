@@ -66,4 +66,17 @@ public interface JvmDecompiler extends Decompiler {
 	 */
 	@Nonnull
 	DecompileResult decompile(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo);
+
+	/**
+	 * @param workspace
+	 * 		Workspace to pull data from.
+	 * @param classInfo
+	 * 		Class to decompile.
+	 *
+	 * @return Java source, or a skipped result if the engine is configured for another output format.
+	 */
+	@Nonnull
+	default DecompileResult decompileJava(@Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo) {
+		return decompile(workspace, classInfo);
+	}
 }
