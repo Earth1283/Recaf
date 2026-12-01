@@ -37,6 +37,7 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(BitwiseFoldingTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(DispatcherInliningTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(OpaquePredicateFoldingTransformer.class.getName(), Map.of()),
+			new TransformationPreset.TransformerPreset(EmptyControlFlowRemovingTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(DeadCodeRemovingTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(GotoInliningTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(VariableFoldingTransformer.class.getName(), Map.of())),

@@ -66,8 +66,8 @@ public class GotoInliningTransformer implements JvmClassTransformer {
 		for (int m = 0; m < node.methods.size(); m++) {
 			MethodNode base = node.methods.get(m);
 
-			// Skip if abstract.
-			if (base.instructions == null)
+			// Copy and prune only methods with a candidate jump.
+			if (!hasGoto(base) || ((node.version & 0xFFFF) <= V1_6 && hasLegacySubroutine(base)))
 				continue;
 
 			// Because of the multiple "stages" we do, it's easier if we work on a copy of the method
@@ -118,43 +118,15 @@ public class GotoInliningTransformer implements JvmClassTransformer {
 
 			// Lastly record implicit flow into labels.
 			// This just means if the code flows linearly from "A" into "B".
-			for (int i = 0; i < instructions.size(); i++) {
-				AbstractInsnNode insn = instructions.get(i);
-				if (insn instanceof LabelNode targetLabel) {
-					AbstractInsnNode prev = targetLabel.getPrevious();
-
-					// If the target label has no previous instruction then it must be the first label of the method.
-					// Thus, it makes sense to say "yeah, we can flow here".
-					if (prev == null) {
-						visitCounters.of(targetLabel).markImplicitFlow();
-						continue;
-					}
-
-					// We want to see if we can naturally flow into this position.
-					// Begin walking backwards linearly and see if we can end up at this target label.
-					while (true) {
-						// If we encounter an instruction that terminates linear flow we will stop walking backward.
-						// This should imply that the target label cannot naturally be flowed into.
-						if (isTerminalOrAlwaysTakeFlowControl(prev.getOpcode()))
-							break;
-
-						// If we encounter another label that is visited at least once while walking backwards
-						// then the flow should continue from there to our target label.
-						if (prev instanceof LabelNode prevLabel && visitCounters.of(prevLabel).isVisited()) {
-							visitCounters.of(targetLabel).markImplicitFlow();
-							break;
-						}
-
-						// Step backwards.
-						prev = prev.getPrevious();
-
-						// Same check that we had before the while loop. If we hit the start of the method,
-						// then of course we can flow to here.
-						if (prev == null) {
-							visitCounters.of(targetLabel).markImplicitFlow();
-							break;
-						}
-					}
+			boolean fallsThrough = true;
+			for (AbstractInsnNode insn : instructions) {
+				if (insn instanceof LabelNode label) {
+					VisitCounter counter = visitCounters.of(label);
+					if (fallsThrough)
+						counter.markImplicitFlow();
+					fallsThrough = counter.isVisited();
+				} else if (isTerminalOrAlwaysTakeFlowControl(insn.getOpcode())) {
+					fallsThrough = false;
 				}
 			}
 
@@ -360,6 +332,15 @@ public class GotoInliningTransformer implements JvmClassTransformer {
 	@Override
 	public List<TransformationParameter<?>> getParameterDefinitions() {
 		return List.of(BACKWARDS_SWITCH_FLOW_PARAMETER);
+	}
+
+	private static boolean hasGoto(MethodNode method) {
+		if (method.instructions == null)
+			return false;
+		for (AbstractInsnNode instruction : method.instructions)
+			if (instruction.getOpcode() == GOTO)
+				return true;
+		return false;
 	}
 
 	/**

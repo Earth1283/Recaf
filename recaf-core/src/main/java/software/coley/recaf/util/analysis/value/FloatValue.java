@@ -28,7 +28,7 @@ public non-sealed interface FloatValue extends ReValue {
 	 */
 	@Nonnull
 	static FloatValue of(float value) {
-		if (value == 0) return VAL_0;
+		if (Float.floatToRawIntBits(value) == 0) return VAL_0;
 		else if (value == 1) return VAL_1;
 		else if (value == -1) return VAL_M1;
 		else if (value == 2) return VAL_2;
@@ -159,7 +159,7 @@ public non-sealed interface FloatValue extends ReValue {
 			float f1 = (float) value.getAsDouble();
 			float f2 = (float) otherValue.getAsDouble();
 			if (Float.isNaN(f1) || Float.isNaN(f2)) return IntValue.VAL_1;
-			return IntValue.of(Float.compare(f1, f2));
+			return IntValue.of(f1 == f2 ? 0 : f1 < f2 ? -1 : 1);
 		}
 		return IntValue.UNKNOWN;
 	}
@@ -172,7 +172,7 @@ public non-sealed interface FloatValue extends ReValue {
 			float f1 = (float) value.getAsDouble();
 			float f2 = (float) otherValue.getAsDouble();
 			if (Float.isNaN(f1) || Float.isNaN(f2)) return IntValue.VAL_M1;
-			return IntValue.of(Float.compare(f1, f2));
+			return IntValue.of(f1 == f2 ? 0 : f1 < f2 ? -1 : 1);
 		}
 		return IntValue.UNKNOWN;
 	}

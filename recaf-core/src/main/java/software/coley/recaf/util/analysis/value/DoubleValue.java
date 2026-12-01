@@ -27,7 +27,7 @@ public non-sealed interface DoubleValue extends ReValue {
 	 */
 	@Nonnull
 	static DoubleValue of(double value) {
-		if (value == 0) return VAL_0;
+		if (Double.doubleToRawLongBits(value) == 0) return VAL_0;
 		else if (value == 1) return VAL_1;
 		else if (value == -1) return VAL_M1;
 		else if (value == Double.MAX_VALUE) return VAL_MAX;
@@ -152,7 +152,7 @@ public non-sealed interface DoubleValue extends ReValue {
 			double f1 = value.getAsDouble();
 			double f2 = otherValue.getAsDouble();
 			if (Double.isNaN(f1) || Double.isNaN(f2)) return IntValue.VAL_1;
-			return IntValue.of(Double.compare(f1, f2));
+			return IntValue.of(f1 == f2 ? 0 : f1 < f2 ? -1 : 1);
 		}
 		return IntValue.UNKNOWN;
 	}
@@ -165,7 +165,7 @@ public non-sealed interface DoubleValue extends ReValue {
 			double f1 = value.getAsDouble();
 			double f2 = otherValue.getAsDouble();
 			if (Double.isNaN(f1) || Double.isNaN(f2)) return IntValue.VAL_M1;
-			return IntValue.of(Double.compare(f1, f2));
+			return IntValue.of(f1 == f2 ? 0 : f1 < f2 ? -1 : 1);
 		}
 		return IntValue.UNKNOWN;
 	}
@@ -175,7 +175,7 @@ public non-sealed interface DoubleValue extends ReValue {
 		OptionalDouble value = value();
 		OptionalDouble otherValue = other.value();
 		if (value.isPresent() && otherValue.isPresent())
-			return of((float) (value.getAsDouble() % otherValue.getAsDouble()));
+			return of(value.getAsDouble() % otherValue.getAsDouble());
 		return UNKNOWN;
 	}
 

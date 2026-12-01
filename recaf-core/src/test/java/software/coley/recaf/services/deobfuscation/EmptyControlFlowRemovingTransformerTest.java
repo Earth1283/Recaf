@@ -5,6 +5,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
+import org.objectweb.asm.tree.MethodNode;
+import software.coley.recaf.services.deobfuscation.transform.generic.DeadCodeRemovingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.EmptyControlFlowRemovingTransformer;
 import software.coley.recaf.services.transform.JvmClassTransformer;
 import software.coley.recaf.services.transform.JvmTransformResult;
@@ -172,6 +175,113 @@ class EmptyControlFlowRemovingTransformerTest extends TransformerTestBase {
 				""", PLAN);
 	}
 
+	@Test
+	void threadsSharedTrampolinesAndDropsDefaultEquivalentSwitchKeysInOnePass() throws Exception {
+		assemble("""
+				.method public static example ()I {
+				    code: {
+				        iconst_0
+				        invokestatic Example.select (I)I
+				        iconst_2
+				        invokestatic Example.select (I)I
+				        bipush 9
+				        invokestatic Example.select (I)I
+				        iadd
+				        iadd
+				        ireturn
+				    }
+				}
+				.method static select (I)I {
+				    parameters: { key },
+				    code: {
+				        iload key
+				        tableswitch {
+				            min: 0, max: 7,
+				            cases: { DefaultHop, DefaultHop, CaseHop, DefaultHop, DefaultHop, DefaultHop, CaseHop, DefaultHop },
+				            default: Default
+				        }
+				    CaseHop:
+				        goto SharedHop
+				    DefaultHop:
+				        goto Default
+				    SharedHop:
+				        goto Case
+				    Default:
+				        iconst_1
+				        ireturn
+				    Case:
+				        bipush 20
+				        ireturn
+				    }
+				}
+				""", false);
+		assertEquals(22, invokeExample());
+		JvmTransformResult result = newApplier().transformJvm(List.of(
+				EmptyControlFlowRemovingTransformer.class, DeadCodeRemovingTransformer.class));
+		assertTrue(result.getTransformerFailures().isEmpty(), () -> result.getTransformerFailures().toString());
+		result.apply();
+
+		assertEquals(22, invokeExample());
+		assertFalse(opcodes("select").contains(GOTO));
+		LookupSwitchInsnNode lookup = Arrays.stream(method("select").instructions.toArray())
+				.filter(LookupSwitchInsnNode.class::isInstance).map(LookupSwitchInsnNode.class::cast)
+				.findFirst().orElseThrow();
+		assertEquals(List.of(2, 6), lookup.keys);
+		assertSame(lookup.labels.get(0), lookup.labels.get(1));
+		assertTrue(newApplier().transformJvm(PLAN).getTransformedClasses().isEmpty());
+	}
+
+	@Test
+	void keepsProtectedTrampolineAndItsHandler() {
+		validateNoTransformation("""
+				.method public static example ()I {
+				    exceptions: { { Protected, EndProtected, Handler, * } },
+				    code: {
+				        goto Protected
+				    Other:
+				        bipush 7
+				        ireturn
+				    Protected:
+				        goto Other
+				    EndProtected:
+				    Handler:
+				        pop
+				        bipush 9
+				        ireturn
+				    }
+				}
+				""", PLAN);
+	}
+
+	@Test
+	void lookupKeepsDistinctLoopAndDropsDuplicateDefaultKey() throws Exception {
+		assemble("""
+				.method public static example ()I {
+				    code: {
+				        iconst_0
+				        lookupswitch { 0: DefaultHop, 1: Loop, default: Default }
+				    DefaultHop:
+				        goto Default
+				    Loop:
+				        goto Cycle
+				    Cycle:
+				        goto Loop
+				    Default:
+				        bipush 42
+				        ireturn
+				    }
+				}
+				""", false);
+		assertEquals(42, invokeExample());
+		apply();
+		assertEquals(42, invokeExample());
+		assertTrue(opcodes("example").contains(GOTO));
+		LookupSwitchInsnNode lookup = Arrays.stream(method("example").instructions.toArray())
+				.filter(LookupSwitchInsnNode.class::isInstance).map(LookupSwitchInsnNode.class::cast)
+				.findFirst().orElseThrow();
+		assertEquals(List.of(1), lookup.keys);
+	}
+
 	private Object invokeExample() {
 		return invokeStatic(CLASS_NAME, "example", CLASS_NAME);
 	}
@@ -184,9 +294,12 @@ class EmptyControlFlowRemovingTransformerTest extends TransformerTestBase {
 	}
 
 	private List<Integer> opcodes(String methodName) {
+		return Arrays.stream(method(methodName).instructions.toArray()).map(AbstractInsnNode::getOpcode).toList();
+	}
+
+	private MethodNode method(String methodName) {
 		ClassNode node = new ClassNode();
 		get(CLASS_NAME).getClassReader().accept(node, 0);
-		var method = node.methods.stream().filter(candidate -> candidate.name.equals(methodName)).findFirst().orElseThrow();
-		return Arrays.stream(method.instructions.toArray()).map(AbstractInsnNode::getOpcode).toList();
+		return node.methods.stream().filter(candidate -> candidate.name.equals(methodName)).findFirst().orElseThrow();
 	}
 }

@@ -229,7 +229,7 @@ public class ReInterpreter extends Interpreter<ReValue> implements Opcodes {
 					}
 					case ConstantDynamic constantDynamic -> {
 						Type dynamicType = Type.getType(constantDynamic.getDescriptor());
-						return newValue(dynamicType, Nullness.NOT_NULL);
+						return newValue(dynamicType);
 					}
 					case null, default -> throw new AnalyzerException(insn, "Illegal LDC value " + value);
 				}

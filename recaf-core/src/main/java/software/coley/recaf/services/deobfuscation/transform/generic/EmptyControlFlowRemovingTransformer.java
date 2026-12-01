@@ -12,6 +12,7 @@ import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
 import software.coley.recaf.info.JvmClassInfo;
 import software.coley.recaf.services.transform.ClassTransformer;
 import software.coley.recaf.services.transform.JvmClassTransformer;
@@ -22,6 +23,7 @@ import software.coley.recaf.workspace.model.bundle.JvmClassBundle;
 import software.coley.recaf.workspace.model.resource.WorkspaceResource;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -30,7 +32,7 @@ import java.util.Set;
 
 import static org.objectweb.asm.Opcodes.*;
 
-/** Removes empty control-flow paths while preserving observable evaluation and termination. */
+/** Removes empty control-flow paths and shortens chains of unconditional jumps. */
 @Dependent
 public class EmptyControlFlowRemovingTransformer implements JvmClassTransformer {
 	public static final String IDENTIFIER = "peephole.flow.empty";
@@ -40,24 +42,25 @@ public class EmptyControlFlowRemovingTransformer implements JvmClassTransformer 
 	                      @Nonnull WorkspaceResource resource, @Nonnull JvmClassBundle bundle,
 	                      @Nonnull JvmClassInfo initialClassState) {
 		ClassNode node = context.getNode(bundle, initialClassState);
-		// ASM cannot recompute frames for a class containing legacy subroutines.
-		if ((node.version & 0xFFFF) <= V1_6 && node.methods.stream().anyMatch(EmptyControlFlowRemovingTransformer::hasSubroutine))
+		int majorVersion = node.version & 0xFFFF;
+		// Java 6 classes can use stack maps, but ASM cannot recompute them with JSR/RET.
+		if (majorVersion == V1_6 && node.methods.stream().anyMatch(AsmInsnUtil::hasLegacySubroutine))
 			return;
 		boolean dirty = false;
-		for (MethodNode method : node.methods)
-			if (method.instructions != null && method.instructions.size() > 0)
+		for (MethodNode method : node.methods) {
+			if (method.instructions != null && hasBranches(method.instructions)
+					&& (majorVersion > V1_5 || !AsmInsnUtil.hasLegacySubroutine(method)))
 				dirty |= new MethodFlow(method).simplify();
+		}
 		if (dirty) {
 			context.setRecomputeFrames(initialClassState.getName());
 			context.setNode(bundle, initialClassState, node);
 		}
 	}
 
-	private static boolean hasSubroutine(MethodNode method) {
-		if (method.instructions == null)
-			return false;
-		for (AbstractInsnNode insn : method.instructions)
-			if (insn.getOpcode() == JSR || insn.getOpcode() == RET)
+	private static boolean hasBranches(InsnList instructions) {
+		for (AbstractInsnNode insn : instructions)
+			if (insn instanceof JumpInsnNode || insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode)
 				return true;
 		return false;
 	}
@@ -104,18 +107,26 @@ public class EmptyControlFlowRemovingTransformer implements JvmClassTransformer 
 		private final InsnList instructions;
 		private final boolean hasHandlers;
 		private final Set<LabelNode> entryLabels = new HashSet<>();
+		private final Set<AbstractInsnNode> protectedTrampolines;
+		private final Set<AbstractInsnNode> replaced = new HashSet<>();
 		private final Map<AbstractInsnNode, AbstractInsnNode> overPadding = new IdentityHashMap<>();
-		private final Map<AbstractInsnNode, AbstractInsnNode> overGotos = new IdentityHashMap<>();
+		private final Map<AbstractInsnNode, LabelNode> overGotos = new IdentityHashMap<>();
 		private final List<Runnable> edits = new ArrayList<>();
 
 		private MethodFlow(MethodNode method) {
 			instructions = method.instructions;
 			hasHandlers = method.tryCatchBlocks != null && !method.tryCatchBlocks.isEmpty();
-			if (hasHandlers)
-				method.tryCatchBlocks.forEach(block -> entryLabels.add(block.handler));
+			protectedTrampolines = hasHandlers ? protectedTrampolines(method) : Set.of();
+			if (hasHandlers) {
+				for (TryCatchBlockNode block : method.tryCatchBlocks) {
+					entryLabels.add(block.start);
+					entryLabels.add(block.end);
+					entryLabels.add(block.handler);
+				}
+			}
 			AbstractInsnNode next = null;
 			for (AbstractInsnNode insn = instructions.getLast(); insn != null; insn = insn.getPrevious()) {
-				if (isPadding(insn))
+				if (isPadding(insn) && !protectedTrampolines.contains(insn))
 					overPadding.put(insn, next);
 				else
 					next = insn;
@@ -131,13 +142,42 @@ public class EmptyControlFlowRemovingTransformer implements JvmClassTransformer 
 			}
 		}
 
+		private static Set<AbstractInsnNode> protectedTrampolines(MethodNode method) {
+			InsnList instructions = method.instructions;
+			int[] boundaries = new int[instructions.size()];
+			for (TryCatchBlockNode block : method.tryCatchBlocks) {
+				int start = instructions.indexOf(block.start);
+				int end = instructions.indexOf(block.end);
+				if (start < 0 || end < start)
+					continue;
+				boundaries[start]++;
+				boundaries[end]--;
+			}
+			Set<AbstractInsnNode> protectedTrampolines = new HashSet<>();
+			int coverage = 0;
+			int index = 0;
+			for (AbstractInsnNode instruction : instructions) {
+				coverage += boundaries[index++];
+				int opcode = instruction.getOpcode();
+				// Skipping a protected instruction can alter the locals merged into its handler.
+				if (coverage > 0 && (opcode == GOTO || opcode == NOP))
+					protectedTrampolines.add(instruction);
+			}
+			return protectedTrampolines;
+		}
+
 		private boolean simplify() {
 			for (AbstractInsnNode insn : instructions) {
+				if (replaced.contains(insn))
+					continue;
 				if (insn instanceof JumpInsnNode jump) {
 					int opcode = jump.getOpcode();
 					if (opcode == GOTO) {
-						if (targetIsNext(jump, jump.label))
+						LabelNode target = threadedTarget(jump.label);
+						if (!protectedTrampolines.contains(jump) && targetIsNext(jump, target))
 							replace(jump, new InsnNode(NOP));
+						else
+							redirect(jump, target);
 					} else if (opcode != JSR) {
 						simplifyConditional(jump);
 					}
@@ -171,23 +211,78 @@ public class EmptyControlFlowRemovingTransformer implements JvmClassTransformer 
 			}
 
 			JumpInsnNode trampoline = privateFallthroughGoto(jump);
-			if (trampoline == null || !targetIsNext(trampoline, jump.label))
-				return;
-			if (Boolean.TRUE.equals(decision) && skipped == producer && taken != null && taken != producer) {
-				// The condition exits immediately and the only loop-body instruction jumps back to it.
-				dropBranch(jump, 1, null);
-				replace(trampoline, new InsnNode(NOP));
-			} else if (instructions.indexOf(trampoline.label) > instructions.indexOf(trampoline)) {
-				// The fallthrough arm only skips over the other arm. Invert the test to make that arm fall through.
-				replace(jump, new JumpInsnNode(invert(opcode), trampoline.label));
-				replace(trampoline, new InsnNode(NOP));
+			if (trampoline != null && targetIsNext(trampoline, jump.label)) {
+				if (Boolean.TRUE.equals(decision) && skipped == producer && taken != null && taken != producer) {
+					// The condition exits immediately and the only loop-body instruction jumps back to it.
+					dropBranch(jump, 1, null);
+					replace(trampoline, new InsnNode(NOP));
+					return;
+				}
+				if (instructions.indexOf(trampoline.label) > instructions.indexOf(trampoline)) {
+					// Make the nonempty arm fall through and send the inverted branch directly to its target.
+					replace(jump, new JumpInsnNode(invert(opcode), threadedTarget(trampoline.label)));
+					replace(trampoline, new InsnNode(NOP));
+					return;
+				}
 			}
+			redirect(jump, threadedTarget(jump.label));
 		}
 
 		private void simplifySwitch(AbstractInsnNode insn, LabelNode defaultLabel, List<LabelNode> labels) {
+			LabelNode target = threadedTarget(defaultLabel);
 			AbstractInsnNode common = continuation(defaultLabel);
-			if (common != null && labels.stream().allMatch(label -> continuation(label) == common))
-				dropBranch(insn, 1, targetIsNext(insn, defaultLabel) ? null : defaultLabel);
+			LabelNode[] targets = new LabelNode[labels.size()];
+			int count = 0;
+			int first = -1;
+			int last = -1;
+			boolean changed = target != defaultLabel;
+			for (int i = 0; i < labels.size(); i++) {
+				LabelNode label = labels.get(i);
+				LabelNode destination = threadedTarget(label);
+				if (destination == target || (common != null && continuation(label) == common)) {
+					targets[i] = target;
+				} else {
+					targets[i] = destination;
+					count++;
+					if (first < 0)
+						first = i;
+					last = i;
+				}
+				changed |= targets[i] != label;
+			}
+			if (count == 0) {
+				dropBranch(insn, 1, targetIsNext(insn, target) ? null : target);
+			} else if (insn instanceof TableSwitchInsnNode table) {
+				int span = last - first + 1;
+				if (8L + 8L * count < 12L + 4L * span) {
+					replace(insn, sparseSwitch(insn, target, targets, count));
+				} else if (changed || span < labels.size()) {
+					LabelNode[] trimmed = Arrays.copyOfRange(targets, first, last + 1);
+					replace(table, new TableSwitchInsnNode(table.min + first, table.min + last, target, trimmed));
+				}
+			} else if (changed || count < labels.size()) {
+				replace(insn, sparseSwitch(insn, target, targets, count));
+			}
+		}
+
+		private static LookupSwitchInsnNode sparseSwitch(AbstractInsnNode original, LabelNode defaultLabel,
+		                                                 LabelNode[] targets, int count) {
+			int[] keys = new int[count];
+			LabelNode[] labels = new LabelNode[count];
+			int entry = 0;
+			for (int i = 0; i < targets.length; i++) {
+				if (targets[i] != defaultLabel) {
+					keys[entry] = original instanceof TableSwitchInsnNode table ? table.min + i
+							: ((LookupSwitchInsnNode) original).keys.get(i);
+					labels[entry++] = targets[i];
+				}
+			}
+			return new LookupSwitchInsnNode(defaultLabel, keys, labels);
+		}
+
+		private void redirect(JumpInsnNode jump, LabelNode target) {
+			if (target != jump.label)
+				edits.add(() -> jump.label = target);
 		}
 
 		private boolean targetIsNext(AbstractInsnNode source, LabelNode target) {
@@ -237,6 +332,8 @@ public class EmptyControlFlowRemovingTransformer implements JvmClassTransformer 
 			for (AbstractInsnNode insn = branch.getNext(); insn != null; insn = insn.getNext()) {
 				if (entryLabels.contains(insn))
 					break;
+				if (protectedTrampolines.contains(insn))
+					break;
 				if (!isPadding(insn))
 					return insn.getOpcode() == GOTO ? (JumpInsnNode) insn : null;
 			}
@@ -245,28 +342,58 @@ public class EmptyControlFlowRemovingTransformer implements JvmClassTransformer 
 
 		@Nullable
 		private AbstractInsnNode firstOperation(@Nullable AbstractInsnNode node) {
-			return node != null && isPadding(node) ? overPadding.get(node) : node;
+			return overPadding.getOrDefault(node, node);
 		}
 
 		@Nullable
 		private AbstractInsnNode continuation(@Nullable AbstractInsnNode start) {
-			AbstractInsnNode node = firstOperation(start);
-			if (node == null || node.getOpcode() != GOTO)
-				return node;
-			List<AbstractInsnNode> path = new ArrayList<>();
-			while (node != null && node.getOpcode() == GOTO && !overGotos.containsKey(node)) {
-				path.add(node);
-				overGotos.put(node, null); // A revisit while walking this path indicates a cycle.
-				node = firstOperation(((JumpInsnNode) node).label);
+			AbstractInsnNode operation = firstOperation(start);
+			if (canThread(operation)) {
+				LabelNode target = resolve((JumpInsnNode) operation);
+				return target == null ? null : firstOperation(target);
 			}
-			AbstractInsnNode target = overGotos.getOrDefault(node, node);
+			return operation;
+		}
+
+		private LabelNode threadedTarget(LabelNode label) {
+			AbstractInsnNode operation = firstOperation(label);
+			if (canThread(operation)) {
+				LabelNode target = resolve((JumpInsnNode) operation);
+				if (target != null)
+					return target;
+			}
+			return label;
+		}
+
+		private boolean canThread(@Nullable AbstractInsnNode operation) {
+			return operation != null && operation.getOpcode() == GOTO && !protectedTrampolines.contains(operation);
+		}
+
+		@Nullable
+		private LabelNode resolve(JumpInsnNode jump) {
+			if (overGotos.containsKey(jump))
+				return overGotos.get(jump);
+			List<AbstractInsnNode> path = new ArrayList<>();
+			AbstractInsnNode operation = jump;
+			LabelNode target;
+			do {
+				path.add(operation);
+				overGotos.put(operation, null); // Revisiting this path means it enters a cycle.
+				target = ((JumpInsnNode) operation).label;
+				operation = firstOperation(target);
+			} while (canThread(operation) && !overGotos.containsKey(operation));
+
+			if (canThread(operation))
+				target = overGotos.get(operation);
+			else if (operation == null)
+				target = null;
 			for (AbstractInsnNode step : path)
 				overGotos.put(step, target);
 			return target;
 		}
 
 		private void replace(AbstractInsnNode original, AbstractInsnNode replacement) {
-			// NOP replacements retain labels and any protected range around the original instruction.
+			replaced.add(original);
 			edits.add(() -> instructions.set(original, replacement));
 		}
 	}

@@ -64,7 +64,7 @@ public class FloatValueImpl implements FloatValue {
 			if (value().isPresent() && otherFloat.value().isPresent()) {
 				double f = value().getAsDouble();
 				double otherF = otherFloat.value().getAsDouble();
-				if (f == otherF)
+				if (Double.doubleToRawLongBits(f) == Double.doubleToRawLongBits(otherF))
 					return FloatValue.of((float) f);
 			}
 			return FloatValue.UNKNOWN;

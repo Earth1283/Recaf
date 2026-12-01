@@ -8,6 +8,7 @@ import software.coley.recaf.services.deobfuscation.transform.generic.CallResultI
 import software.coley.recaf.services.deobfuscation.transform.generic.DeadCodeRemovingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.DispatcherInliningTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.DuplicateCatchMergingTransformer;
+import software.coley.recaf.services.deobfuscation.transform.generic.EmptyControlFlowRemovingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.GotoInliningTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.InvokeDynamicInliningTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.LiteralArrayStringTransformer;
@@ -60,6 +61,7 @@ final class DeobfuscatedView {
 			OpaqueConstantFoldingTransformer.class,
 			DispatcherInliningTransformer.class,
 			OpaquePredicateFoldingTransformer.class,
+			EmptyControlFlowRemovingTransformer.class,
 			GotoInliningTransformer.class,
 			DeadCodeRemovingTransformer.class,
 			DuplicateCatchMergingTransformer.class,

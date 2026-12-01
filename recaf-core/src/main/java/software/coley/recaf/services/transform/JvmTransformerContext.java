@@ -4,6 +4,7 @@ import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -20,6 +21,7 @@ import software.coley.recaf.services.deobfuscation.transform.generic.DeadCodeRem
 import software.coley.recaf.services.deobfuscation.transform.generic.FrameRemovingTransformer;
 import software.coley.recaf.services.inheritance.InheritanceGraph;
 import software.coley.recaf.services.mapping.aggregate.AggregatedMappings;
+import software.coley.recaf.util.AsmInsnUtil;
 import software.coley.recaf.util.ClassMethodPair;
 import software.coley.recaf.util.Types;
 import software.coley.recaf.util.analysis.MethodUsageSupport;
@@ -174,7 +176,7 @@ public class JvmTransformerContext extends AbstractTransformerContext<JvmClassTr
 				if (data.node != null) {
 					// Emit bytecode from the current node
 					boolean recompute = recomputeFrameClasses.contains(data.node.name);
-					int flags = recompute ? ClassWriter.COMPUTE_FRAMES : 0;
+					int flags = recompute ? frameComputationFlags(data.node) : 0;
 					ClassReader reader = reuseConstantPool ? data.initialClass.getClassReader() : null;
 					ClassWriter writer = new WorkspaceClassWriter(inheritanceGraph, reader, flags);
 					try {
@@ -215,6 +217,14 @@ public class JvmTransformerContext extends AbstractTransformerContext<JvmClassTr
 			}
 		}
 		return map;
+	}
+
+	private static int frameComputationFlags(ClassNode node) {
+		// Java 5 and older classes use the type-inferencing verifier. Compute maxima without
+		// stack maps so ASM can serialize legacy JSR/RET in methods that still use subroutines.
+		if ((node.version & 0xFFFF) <= Opcodes.V1_5 && node.methods.stream().anyMatch(AsmInsnUtil::hasLegacySubroutine))
+			return ClassWriter.COMPUTE_MAXS;
+		return ClassWriter.COMPUTE_FRAMES;
 	}
 
 	/**

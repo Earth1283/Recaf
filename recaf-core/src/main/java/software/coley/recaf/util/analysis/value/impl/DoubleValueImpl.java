@@ -60,7 +60,7 @@ public class DoubleValueImpl implements DoubleValue {
 			if (value().isPresent() && otherDouble.value().isPresent()) {
 				double d = value().getAsDouble();
 				double otherD = otherDouble.value().getAsDouble();
-				if (d == otherD)
+				if (Double.doubleToRawLongBits(d) == Double.doubleToRawLongBits(otherD))
 					return DoubleValue.of(d);
 			}
 			return DoubleValue.UNKNOWN;

@@ -376,8 +376,7 @@ class DeobfuscationWindowTest extends BaseFxTest {
 					() -> new BitwiseFoldingTransformer(mock(InheritanceGraphService.class))));
 			if (includeOrderingTransformers) {
 				manager.registerJvmClassTransformer(DeadCodeRemovingTransformer.class, DeadCodeRemovingTransformer::new);
-				manager.registerJvmClassTransformer(OpaquePredicateFoldingTransformer.class,
-						() -> new OpaquePredicateFoldingTransformer(mock(InheritanceGraphService.class)));
+				manager.registerJvmClassTransformer(OpaquePredicateFoldingTransformer.class, OpaquePredicateFoldingTransformer::new);
 			}
 			window = onFx(() -> new DeobfuscationWindow(manager, service, workspaces, decompiler, assemblerManager,
 					mock(ConfigComponentManager.class), mock(TransformationPresetManager.class),

@@ -566,7 +566,7 @@ public class AsmInsnUtil implements Opcodes {
 	 */
 	@Nonnull
 	public static AbstractInsnNode floatToInsn(float value) {
-		if (value == 0)
+		if (Float.floatToRawIntBits(value) == 0)
 			return new InsnNode(FCONST_0);
 		if (value == 1)
 			return new InsnNode(FCONST_1);
@@ -585,7 +585,7 @@ public class AsmInsnUtil implements Opcodes {
 	 */
 	@Nonnull
 	public static AbstractInsnNode doubleToInsn(double value) {
-		if (value == 0)
+		if (Double.doubleToRawLongBits(value) == 0)
 			return new InsnNode(DCONST_0);
 		if (value == 1)
 			return new InsnNode(DCONST_1);
@@ -677,6 +677,20 @@ public class AsmInsnUtil implements Opcodes {
 				type == AbstractInsnNode.TABLESWITCH_INSN ||
 				type == AbstractInsnNode.LOOKUPSWITCH_INSN ||
 				insn.getOpcode() == ATHROW || insn.getOpcode() == RET;
+	}
+
+	/**
+	 * @param method
+	 * 		Method to inspect.
+	 * @return Whether the method contains a legacy subroutine opcode.
+	 */
+	public static boolean hasLegacySubroutine(@Nonnull MethodNode method) {
+		if (method.instructions != null) {
+			for (AbstractInsnNode instruction : method.instructions)
+				if (instruction.getOpcode() == JSR || instruction.getOpcode() == RET)
+					return true;
+		}
+		return false;
 	}
 
 	/**
