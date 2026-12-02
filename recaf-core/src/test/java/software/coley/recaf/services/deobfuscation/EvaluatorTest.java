@@ -102,6 +102,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -1768,6 +1769,31 @@ public class EvaluatorTest extends TransformerTestBase {
 		// Nothing runs on the object before it is read, so the parent's field can only be seeded through the override's chain.
 		EvaluationResult result = evaluator.evaluate(runner.name, "run", "()I", null, List.of());
 		assertIntValue(0, assertInstanceOf(EvaluationYieldResult.class, result).value());
+	}
+
+	@Test
+	void nestedStaticCallsReuseTheirClassSnapshotForSupportChecks() {
+		ClassNode helper = syntheticClass("synthetic/Helper", Opcodes.ACC_PUBLIC);
+		helper.methods.add(syntheticMethod("value", "()I", Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+				new InsnNode(Opcodes.ICONST_2), new InsnNode(Opcodes.IRETURN)));
+		ClassNode caller = syntheticClass("synthetic/Caller", Opcodes.ACC_PUBLIC);
+		caller.methods.add(syntheticMethod("run", "()I", Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+				new MethodInsnNode(Opcodes.INVOKESTATIC, helper.name, "value", "()I", false),
+				new MethodInsnNode(Opcodes.INVOKESTATIC, helper.name, "value", "()I", false),
+				new InsnNode(Opcodes.IADD), new InsnNode(Opcodes.IRETURN)));
+		Evaluator evaluator = evaluatorWithOverrides(List.of(), caller);
+		evaluator.setAllowUnsupportedUnreachableInstructions(true);
+		AtomicInteger helperReads = new AtomicInteger();
+		evaluator.setClassNodeProvider(name -> {
+			if (!helper.name.equals(name))
+				return null;
+			helperReads.incrementAndGet();
+			return helper;
+		});
+
+		var result = evaluator.evaluate(caller.name, "run", "()I", null, List.of());
+		assertIntValue(4, assertInstanceOf(EvaluationYieldResult.class, result).value());
+		assertEquals(1, helperReads.get());
 	}
 
 	@Test

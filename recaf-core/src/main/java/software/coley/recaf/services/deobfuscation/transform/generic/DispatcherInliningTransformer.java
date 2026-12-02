@@ -1,33 +1,56 @@
 package software.coley.recaf.services.deobfuscation.transform.generic;
 
 import jakarta.annotation.Nonnull;
+import jakarta.annotation.Nullable;
 import jakarta.enterprise.context.Dependent;
 import jakarta.inject.Inject;
-import org.objectweb.asm.tree.*;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
+import org.objectweb.asm.tree.VarInsnNode;
+import org.objectweb.asm.tree.analysis.Analyzer;
+import org.objectweb.asm.tree.analysis.AnalyzerException;
 import org.objectweb.asm.tree.analysis.Frame;
 import software.coley.recaf.info.JvmClassInfo;
 import software.coley.recaf.services.inheritance.InheritanceGraph;
 import software.coley.recaf.services.inheritance.InheritanceGraphService;
-import software.coley.recaf.services.transform.*;
+import software.coley.recaf.services.transform.ClassTransformer;
+import software.coley.recaf.services.transform.JvmClassTransformer;
+import software.coley.recaf.services.transform.JvmTransformerContext;
+import software.coley.recaf.services.transform.TransformationException;
+import software.coley.recaf.util.AsmInsnUtil;
+import software.coley.recaf.util.analysis.ReInterpreter;
 import software.coley.recaf.util.analysis.value.IntValue;
 import software.coley.recaf.util.analysis.value.ReValue;
 import software.coley.recaf.workspace.model.Workspace;
 import software.coley.recaf.workspace.model.bundle.JvmClassBundle;
 import software.coley.recaf.workspace.model.resource.WorkspaceResource;
 
-import java.util.HashSet;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.objectweb.asm.Opcodes.*;
 
-/**
- * Threads constant local or operand-stack dispatcher states directly to their switch destination.
- * No blocks are copied, and state writes are retained: other readers, exception handlers, loops, and
- * runtime-dependent transitions keep their original semantics. Cleanup passes remove dead bookkeeping.
- */
+/** Specializes incoming edges of integer dispatchers before their stack and local values merge. */
 @Dependent
 public class DispatcherInliningTransformer implements JvmClassTransformer {
 	public static final String IDENTIFIER = "peephole.flow.dispatcher";
+	private static final int MAX_SELECTOR_OPERATIONS = 32;
+	private static final int MAX_INSTRUCTIONS = 30_000;
+	private static final long MAX_FRAME_SLOTS = 8_000_000;
+
 	private final InheritanceGraphService graphService;
 	private InheritanceGraph graph;
 
@@ -46,70 +69,33 @@ public class DispatcherInliningTransformer implements JvmClassTransformer {
 	                      @Nonnull WorkspaceResource resource, @Nonnull JvmClassBundle bundle,
 	                      @Nonnull JvmClassInfo initialClassState) throws TransformationException {
 		ClassNode node = context.getNode(bundle, initialClassState);
+		if ((node.version & 0xffff) == V1_6 && node.methods.stream().anyMatch(AsmInsnUtil::hasLegacySubroutine))
+			return;
 		boolean changed = false;
 		for (MethodNode method : node.methods) {
-			if (method.instructions.size() == 0 || method.instructions.size() > 30_000) continue;
-			// Subsequent variable cleanup must preserve verifier-visible local initialization at every
-			// protected instruction, even non-throwing ones. Leave protected dispatchers intact for now.
-			if (!method.tryCatchBlocks.isEmpty()) continue;
-			// Analyze before any edits. The inserted jumps only bypass non-throwing loads/jumps/switches.
-			Frame<ReValue>[] frames;
+			int size = method.instructions.size();
+			if (size == 0 || size > MAX_INSTRUCTIONS ||
+					size * (method.maxLocals + (long) method.maxStack) > MAX_FRAME_SLOTS)
+				continue;
+			if (!hasSwitch(method) || AsmInsnUtil.hasLegacySubroutine(method))
+				continue;
+			DispatchPaths paths = new DispatchPaths(method);
+			List<Edge> edges = paths.findEdges();
+			if (edges.isEmpty())
+				continue;
+
+			ReInterpreter interpreter = context.newInterpreter(graph);
+			List<Transition> transitions;
 			try {
-				frames = context.newAnalyzer(graph, node, method).analyze(node.name, method);
-			} catch (Exception ex) {
+				// Include every structural predecessor, even paths through opaque conditions.
+				Frame<ReValue>[] frames = new Analyzer<>(interpreter).analyze(node.name, method);
+				transitions = resolve(method, edges, frames, interpreter, paths);
+			} catch (AnalyzerException ex) {
 				continue;
 			}
-			AbstractInsnNode[] instructions = method.instructions.toArray();
-			boolean dirty = false;
-			for (int i = 0; i < instructions.length; i++) {
-				AbstractInsnNode instruction = instructions[i];
-				boolean localStore = instruction instanceof VarInsnNode && instruction.getOpcode() == ISTORE;
-				boolean stackJump = instruction instanceof JumpInsnNode && instruction.getOpcode() == GOTO;
-				if (!localStore && !stackJump) continue;
-				Frame<ReValue> frame = i < frames.length ? frames[i] : null;
-				if (frame == null || frame.getStackSize() == 0) continue;
-				if (!(frame.getStack(frame.getStackSize() - 1) instanceof IntValue value) || !value.hasKnownValue()) continue;
-				if (localStore) {
-					LabelNode target = destination((VarInsnNode) instruction, value.value().getAsInt());
-					if (target == null) continue;
-					method.instructions.insert(instruction, new JumpInsnNode(GOTO, target));
-				} else {
-					AbstractInsnNode dispatcher = follow(((JumpInsnNode) instruction).label, new HashSet<>());
-					LabelNode target = switchDestination(dispatcher, value.value().getAsInt());
-					if (target == null) continue;
-					// The switch consumed just the selector. Preserve any lower stack values and
-					// side effects of computing the selector when bypassing the dispatcher.
-					method.instructions.insertBefore(instruction, new InsnNode(POP));
-					method.instructions.set(instruction, new JumpInsnNode(GOTO, target));
-				}
-				dirty = true;
-			}
-			// javac can merge `condition ? 321 : 69` on the stack before a single ISTORE.
-			// Specialize each literal-producing predecessor by retaining its own state write.
-			// Other incoming edges still use the shared store and dispatcher.
-			for (int i = 0; i < instructions.length; i++) {
-				Integer state = literal(instructions[i]);
-				if (state == null || i >= frames.length || frames[i] == null) continue;
-				AbstractInsnNode next = follow(instructions[i].getNext(), new HashSet<>());
-				// A stack dispatcher can also be reached by fallthrough from a literal.
-				LabelNode stackTarget = switchDestination(next, state);
-				if (stackTarget != null) {
-					InsnList transition = new InsnList();
-					transition.add(new InsnNode(POP));
-					transition.add(new JumpInsnNode(GOTO, stackTarget));
-					method.instructions.insert(instructions[i], transition);
-					dirty = true;
-					continue;
-				}
-				if (!(next instanceof VarInsnNode store) || store.getOpcode() != ISTORE) continue;
-				LabelNode target = destination(store, state);
-				if (target == null) continue;
-				InsnList transition = new InsnList();
-				transition.add(new VarInsnNode(ISTORE, store.var)); transition.add(new JumpInsnNode(GOTO, target));
-				method.instructions.insert(instructions[i], transition);
-				dirty = true;
-			}
-			if (dirty) {
+			if (!transitions.isEmpty()) {
+				for (Transition transition : transitions)
+					transition.apply(method.instructions);
 				context.pruneDeadCode(node, method);
 				changed = true;
 			}
@@ -120,49 +106,236 @@ public class DispatcherInliningTransformer implements JvmClassTransformer {
 		}
 	}
 
-	private static Integer literal(AbstractInsnNode instruction) {
-		int op = instruction.getOpcode();
-		if (op >= ICONST_M1 && op <= ICONST_5) return op - ICONST_0;
-		if (instruction instanceof IntInsnNode number && (op == BIPUSH || op == SIPUSH)) return number.operand;
-		if (instruction instanceof LdcInsnNode ldc && ldc.cst instanceof Integer number) return number;
-		return null;
+	private static boolean hasSwitch(MethodNode method) {
+		for (AbstractInsnNode insn : method.instructions)
+			if (isSwitch(insn))
+				return true;
+		return false;
 	}
 
-	private static LabelNode destination(VarInsnNode store, int state) {
-		Set<AbstractInsnNode> seen = new HashSet<>();
-		AbstractInsnNode next = follow(store.getNext(), seen);
-		if (!(next instanceof VarInsnNode load) || load.getOpcode() != ILOAD || load.var != store.var) return null;
-		return switchDestination(follow(load.getNext(), seen), state);
+	private static boolean isSwitch(@Nullable AbstractInsnNode insn) {
+		return insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode;
+	}
+
+	private static List<Transition> resolve(MethodNode method, List<Edge> edges, Frame<ReValue>[] frames,
+	                                        ReInterpreter interpreter, DispatchPaths paths) throws AnalyzerException {
+		List<Transition> transitions = new ArrayList<>();
+		Frame<ReValue> outgoing = new Frame<>(method.maxLocals, method.maxStack);
+		for (Edge edge : edges) {
+			Frame<ReValue> input = frames[method.instructions.indexOf(edge.source())];
+			if (input == null)
+				continue;
+			outgoing.init(input);
+			outgoing.execute(edge.source(), interpreter);
+			for (AbstractInsnNode operation : edge.path().operations())
+				outgoing.execute(operation, interpreter);
+			if (outgoing.getStackSize() == 0 ||
+					!(outgoing.getStack(outgoing.getStackSize() - 1) instanceof IntValue value) || !value.hasKnownValue())
+				continue;
+
+			LabelNode target = switchDestination(edge.path().dispatch(), value.value().getAsInt());
+			// A local dispatcher case can lead back to the same selector without changing any state.
+			// Redirecting that edge there again would keep adding jumps on every pass.
+			if (!edge.path().consumesInput() && edge.path().entry() == paths.firstOperation(target))
+				continue;
+			transitions.add(new Transition(edge, target));
+		}
+		return transitions;
 	}
 
 	private static LabelNode switchDestination(AbstractInsnNode instruction, int state) {
 		if (instruction instanceof TableSwitchInsnNode table)
 			return state < table.min || state > table.max ? table.dflt : table.labels.get(state - table.min);
-		if (instruction instanceof LookupSwitchInsnNode lookup) {
-			int index = lookup.keys.indexOf(state);
-			return index < 0 ? lookup.dflt : lookup.labels.get(index);
-		}
-		return null;
+		LookupSwitchInsnNode lookup = (LookupSwitchInsnNode) instruction;
+		int index = Collections.binarySearch(lookup.keys, state);
+		return index < 0 ? lookup.dflt : lookup.labels.get(index);
 	}
 
-	private static AbstractInsnNode follow(AbstractInsnNode instruction, Set<AbstractInsnNode> seen) {
-		while (instruction != null && seen.size() < 512 && seen.add(instruction)) {
-			if (instruction instanceof JumpInsnNode jump && jump.getOpcode() == GOTO) instruction = jump.label;
-			else if (instruction.getOpcode() < 0 || instruction.getOpcode() == NOP) instruction = instruction.getNext();
-			else return instruction;
+	private static BitSet protectedInstructions(MethodNode method) {
+		BitSet protectedInstructions = new BitSet();
+		if (method.tryCatchBlocks.isEmpty())
+			return protectedInstructions;
+		InsnList instructions = method.instructions;
+		int[] boundaries = new int[instructions.size()];
+		for (TryCatchBlockNode block : method.tryCatchBlocks) {
+			int start = instructions.indexOf(block.start);
+			int end = instructions.indexOf(block.end);
+			if (start >= 0 && end > start) {
+				boundaries[start]++;
+				boundaries[end]--;
+			}
 		}
-		return null;
+		int coverage = 0;
+		for (int i = 0; i < boundaries.length; i++) {
+			coverage += boundaries[i];
+			if (coverage > 0)
+				protectedInstructions.set(i);
+		}
+		return protectedInstructions;
 	}
 
-	@Nonnull @Override public String identifier() { return IDENTIFIER; }
-	@Nonnull @Override public Set<Class<? extends ClassTransformer>> recommendedPredecessors() {
+	private static boolean isSelectorOperation(AbstractInsnNode insn) {
+		return switch (insn.getOpcode()) {
+			case ILOAD, IADD, ISUB, IMUL, INEG, ISHL, ISHR, IUSHR, IAND, IOR, IXOR, I2B, I2C, I2S -> true;
+			default -> AsmInsnUtil.isConstIntValue(insn);
+		};
+	}
+
+	private static final class DispatchPaths {
+		private final InsnList instructions;
+		private final BitSet protectedInstructions;
+		private final Map<AbstractInsnNode, AbstractInsnNode> firstOperations = new IdentityHashMap<>();
+		private final Map<AbstractInsnNode, DispatchPath> paths = new IdentityHashMap<>();
+		private final List<AbstractInsnNode> chain = new ArrayList<>();
+
+		private DispatchPaths(MethodNode method) {
+			instructions = method.instructions;
+			protectedInstructions = protectedInstructions(method);
+		}
+
+		private List<Edge> findEdges() {
+			List<Edge> edges = new ArrayList<>();
+			for (AbstractInsnNode source : instructions) {
+				int opcode = source.getOpcode();
+				if (opcode < 0 || opcode == NOP || isProtected(source))
+					continue;
+				if (source instanceof JumpInsnNode jump)
+					addEdge(edges, source, jump.label, true);
+				AbstractInsnNode next = source.getNext();
+				if (!AsmInsnUtil.isTerminalOrAlwaysTakeFlowControl(opcode) &&
+						(next instanceof LabelNode || isSwitch(next) || opcode == ISTORE || opcode == IINC))
+					addEdge(edges, source, next, false);
+			}
+			return edges;
+		}
+
+		private void addEdge(List<Edge> edges, AbstractInsnNode source, AbstractInsnNode start, boolean taken) {
+			AbstractInsnNode entry = firstOperation(start);
+			if (entry == null)
+				return;
+			if (!paths.containsKey(entry))
+				paths.put(entry, readPath(entry));
+			DispatchPath path = paths.get(entry);
+			// A conditional taken edge can be retargeted directly when it needs the same stack and locals.
+			if (path != null && (!taken || source.getOpcode() == GOTO || !path.consumesInput()))
+				edges.add(new Edge(source, taken, path));
+		}
+
+		private boolean isProtected(AbstractInsnNode insn) {
+			int index = instructions.indexOf(insn);
+			return index < 0 || protectedInstructions.get(index);
+		}
+
+		@Nullable
+		private AbstractInsnNode firstOperation(@Nullable AbstractInsnNode start) {
+			AbstractInsnNode current = start;
+			chain.clear();
+			while (current != null && !firstOperations.containsKey(current)) {
+				int opcode = current.getOpcode();
+				if (opcode >= 0 && isProtected(current)) {
+					current = null;
+					break;
+				}
+				if (opcode >= 0 && opcode != NOP && opcode != GOTO)
+					break;
+				// A cached null also marks GOTO cycles and paths through protected bytecode.
+				firstOperations.put(current, null);
+				chain.add(current);
+				current = opcode == GOTO ? ((JumpInsnNode) current).label : current.getNext();
+			}
+			AbstractInsnNode result = firstOperations.getOrDefault(current, current);
+			for (AbstractInsnNode step : chain)
+				firstOperations.put(step, result);
+			return result;
+		}
+
+		@Nullable
+		private DispatchPath readPath(AbstractInsnNode entry) {
+			AbstractInsnNode current = entry;
+			List<AbstractInsnNode> operations = new ArrayList<>();
+			int depth = 0;
+			int required = 0;
+			while (current != null && !isSwitch(current)) {
+				// A shared ISTORE can be reproduced at the incoming edge. All other bypassed
+				// instructions must be side-effect-free, nonthrowing integer selector operations.
+				if (operations.size() == MAX_SELECTOR_OPERATIONS ||
+						!(isSelectorOperation(current) || (current == entry && current.getOpcode() == ISTORE)))
+					return null;
+				depth -= AsmInsnUtil.getSizeConsumed(current);
+				required = Math.max(required, -depth);
+				if (required > 1)
+					return null;
+				depth += AsmInsnUtil.getSizeProduced(current);
+				operations.add(current);
+				current = firstOperation(current.getNext());
+			}
+			if (current == null)
+				return null;
+			// The selector and, optionally, one incoming int are the only stack values used.
+			required = Math.max(required, 1 - depth);
+			if (required > 1 || depth - 1 != -required)
+				return null;
+			return new DispatchPath(entry, current, operations, required == 1);
+		}
+	}
+
+	private record DispatchPath(AbstractInsnNode entry, AbstractInsnNode dispatch,
+	                            List<AbstractInsnNode> operations, boolean consumesInput) {}
+
+	private record Edge(AbstractInsnNode source, boolean taken, DispatchPath path) {}
+
+	private record Transition(Edge edge, LabelNode target) {
+		private void apply(InsnList instructions) {
+			AbstractInsnNode source = edge.source();
+			DispatchPath path = edge.path();
+			InsnList patch = new InsnList();
+			if (path.entry().getOpcode() == ISTORE)
+				patch.add(new VarInsnNode(ISTORE, ((VarInsnNode) path.entry()).var));
+			else if (path.consumesInput())
+				patch.add(new InsnNode(POP));
+			if (edge.taken()) {
+				JumpInsnNode jump = (JumpInsnNode) source;
+				instructions.insertBefore(jump, patch);
+				jump.label = target;
+			} else {
+				patch.add(new JumpInsnNode(GOTO, target));
+				instructions.insert(source, patch);
+			}
+		}
+	}
+
+	@Nonnull
+	@Override
+	public String identifier() {
+		return IDENTIFIER;
+	}
+
+	@Nonnull
+	@Override
+	public Set<Class<? extends ClassTransformer>> recommendedPredecessors() {
 		return Set.of(OpaqueConstantFoldingTransformer.class);
 	}
-	@Nonnull @Override public Set<Class<? extends ClassTransformer>> recommendedSuccessors() {
-		return Set.of(OpaquePredicateFoldingTransformer.class, DeadCodeRemovingTransformer.class, GotoInliningTransformer.class, VariableFoldingTransformer.class);
+
+	@Nonnull
+	@Override
+	public Set<Class<? extends ClassTransformer>> dependencies() {
+		return Set.of(DeadCodeRemovingTransformer.class);
 	}
-	@Override public String beforeExample() {
-		return "int state = 123; while (true) { switch (state) { case 123: state = 321; break; case 321: work(); return; } }";
+
+	@Nonnull
+	@Override
+	public Set<Class<? extends ClassTransformer>> recommendedSuccessors() {
+		return Set.of(OpaquePredicateFoldingTransformer.class,
+				GotoInliningTransformer.class, VariableFoldingTransformer.class);
 	}
-	@Override public String afterExample() { return "work(); return;"; }
+
+	@Override
+	public String beforeExample() {
+		return "int state = 123; while (true) { switch (state ^ 1) { case 122: state = 321; break; case 320: work(); return; } }";
+	}
+
+	@Override
+	public String afterExample() {
+		return "work(); return;";
+	}
 }

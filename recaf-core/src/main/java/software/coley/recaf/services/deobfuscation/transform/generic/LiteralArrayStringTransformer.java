@@ -19,11 +19,15 @@ import software.coley.recaf.info.JvmClassInfo;
 import software.coley.recaf.services.transform.ClassTransformer;
 import software.coley.recaf.services.transform.JvmClassTransformer;
 import software.coley.recaf.services.transform.JvmTransformerContext;
+import software.coley.recaf.util.AsmInsnUtil;
 import software.coley.recaf.workspace.model.Workspace;
 import software.coley.recaf.workspace.model.bundle.JvmClassBundle;
 import software.coley.recaf.workspace.model.resource.WorkspaceResource;
 
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +39,8 @@ import static org.objectweb.asm.Opcodes.*;
 @Dependent
 public class LiteralArrayStringTransformer implements JvmClassTransformer {
 	private static final String STRING = "java/lang/String";
+	private static final String STANDARD_CHARSETS = "java/nio/charset/StandardCharsets";
+	private static final String CHARSET_DESC = "Ljava/nio/charset/Charset;";
 	// A classfile UTF-8 entry has room for up to 65535 bytes, at most three per UTF-16 code unit.
 	private static final int MAX_LITERAL_LENGTH = 65535 / 3;
 
@@ -43,36 +49,76 @@ public class LiteralArrayStringTransformer implements JvmClassTransformer {
 	                      @Nonnull WorkspaceResource resource, @Nonnull JvmClassBundle bundle,
 	                      @Nonnull JvmClassInfo initialClassState) {
 		ClassNode node = context.getNode(bundle, initialClassState);
-		boolean supportsStandardCharsets = (node.version & 0xffff) >= V1_7;
+		int version = node.version & 0xffff;
+		if (version == V1_6 && node.methods.stream().anyMatch(AsmInsnUtil::hasLegacySubroutine))
+			return;
 		boolean changed = false;
 		for (MethodNode method : node.methods)
-			changed |= simplify(method, supportsStandardCharsets);
+			changed |= simplify(method, version);
 		if (changed) {
 			context.setRecomputeFrames(node.name);
 			context.setNode(bundle, initialClassState, node);
 		}
 	}
 
-	private static boolean simplify(MethodNode method, boolean supportsStandardCharsets) {
+	private static boolean simplify(MethodNode method, int version) {
 		InsnList instructions = method.instructions;
-		if (instructions == null)
-			return false;
 		List<StringArray> matches = new ArrayList<>();
+		boolean hasScratch = false;
 		for (AbstractInsnNode insn : instructions) {
-			if (insn instanceof IntInsnNode array && array.getOpcode() == NEWARRAY
-					&& (array.operand == T_CHAR || (array.operand == T_BYTE && supportsStandardCharsets && method.maxStack < 65535))) {
-				StringArray match = match(array);
-				if (match != null)
-					matches.add(match);
+			if (!(insn instanceof IntInsnNode array) || array.getOpcode() != NEWARRAY)
+				continue;
+			StringArray match = match(array, version >= V1_7 && method.maxStack < 65535);
+			if (match != null) {
+				matches.add(match);
+				hasScratch |= match.scratch() != null;
 			}
 		}
 		if (matches.isEmpty())
 			return false;
 
-		// The scratch slot can be reused across matched strings. Reject it if any other instruction or
-		// debugging information uses it, including loads reached through exception handlers.
+		Map<Integer, Integer> uses = hasScratch ? scratchUses(method, matches) : Map.of();
+		boolean changed = false;
+		boolean needsExtraStack = false;
+		for (StringArray match : matches) {
+			Scratch scratch = match.scratch();
+			if (scratch != null) {
+				if (uses.getOrDefault(scratch.slot(), -1) != 0)
+					continue;
+				removeRange(instructions, scratch.start(), scratch.end());
+			}
+			MethodInsnNode constructor = match.constructor();
+			removeRange(instructions, match.input(), constructor);
+			instructions.insertBefore(constructor, new LdcInsnNode(match.literal()));
+			if (match.useRuntimeCharset()) {
+				// ISO-8859-1 maps all byte values exactly. String(byte[]) still picks the target runtime's default.
+				instructions.insertBefore(constructor, new FieldInsnNode(GETSTATIC, STANDARD_CHARSETS, "ISO_8859_1", CHARSET_DESC));
+				instructions.insertBefore(constructor, new MethodInsnNode(INVOKEVIRTUAL, STRING, "getBytes",
+						"(" + CHARSET_DESC + ")[B", false));
+				needsExtraStack = true;
+			} else {
+				constructor.desc = "(Ljava/lang/String;)V";
+			}
+			changed = true;
+		}
+		if (needsExtraStack)
+			method.maxStack++;
+		return changed;
+	}
+
+	private static void removeRange(InsnList instructions, AbstractInsnNode start, AbstractInsnNode end) {
+		for (AbstractInsnNode insn = start; insn != end; ) {
+			AbstractInsnNode next = insn.getNext();
+			instructions.remove(insn);
+			insn = next;
+		}
+	}
+
+	private static Map<Integer, Integer> scratchUses(MethodNode method, List<StringArray> matches) {
+		// A scratch slot can be reused across matched strings. Reject any other reference to it,
+		// including references from exception handlers and debugging information.
 		Map<Integer, Integer> uses = new HashMap<>();
-		for (AbstractInsnNode insn : instructions) {
+		for (AbstractInsnNode insn : method.instructions) {
 			if (insn instanceof VarInsnNode var)
 				uses.merge(var.var, 1, Integer::sum);
 			else if (insn instanceof IincInsnNode inc)
@@ -82,36 +128,12 @@ public class LiteralArrayStringTransformer implements JvmClassTransformer {
 			method.localVariables.forEach(var -> uses.remove(var.index));
 		excludeAnnotatedLocals(uses, method.visibleLocalVariableAnnotations);
 		excludeAnnotatedLocals(uses, method.invisibleLocalVariableAnnotations);
-		for (StringArray match : matches)
-			uses.computeIfPresent(match.slot(), (slot, count) -> count - match.uses());
-
-		boolean changed = false;
-		boolean needsExtraStack = false;
 		for (StringArray match : matches) {
-			if (uses.getOrDefault(match.slot(), -1) != 0)
-				continue;
-			for (AbstractInsnNode insn = match.start(); insn != match.allocation(); ) {
-				AbstractInsnNode next = insn.getNext();
-				instructions.remove(insn);
-				insn = next;
-			}
-			instructions.set(match.constructor().getPrevious(), new LdcInsnNode(match.literal()));
-			if (match.bytes()) {
-				// ISO-8859-1 maps all byte values exactly. Keep String(byte[]) so the target runtime
-				// still picks the default charset, even when Recaf runs with a different one.
-				InsnList encode = new InsnList();
-				encode.add(new FieldInsnNode(GETSTATIC, "java/nio/charset/StandardCharsets", "ISO_8859_1", "Ljava/nio/charset/Charset;"));
-				encode.add(new MethodInsnNode(INVOKEVIRTUAL, STRING, "getBytes", "(Ljava/nio/charset/Charset;)[B", false));
-				instructions.insertBefore(match.constructor(), encode);
-				needsExtraStack = true;
-			} else {
-				match.constructor().desc = "(Ljava/lang/String;)V";
-			}
-			changed = true;
+			Scratch scratch = match.scratch();
+			if (scratch != null)
+				uses.computeIfPresent(scratch.slot(), (slot, count) -> count - scratch.uses());
 		}
-		if (needsExtraStack)
-			method.maxStack++;
-		return changed;
+		return uses;
 	}
 
 	private static void excludeAnnotatedLocals(Map<Integer, Integer> uses, List<LocalVariableAnnotationNode> annotations) {
@@ -120,72 +142,124 @@ public class LiteralArrayStringTransformer implements JvmClassTransformer {
 	}
 
 	@Nullable
-	private static StringArray match(IntInsnNode array) {
-		if (array.visibleTypeAnnotations != null || array.invisibleTypeAnnotations != null)
+	private static StringArray match(IntInsnNode array, boolean canEncode) {
+		if ((array.operand != T_CHAR && array.operand != T_BYTE) ||
+				array.visibleTypeAnnotations != null || array.invisibleTypeAnnotations != null)
 			return null;
 		boolean bytes = array.operand == T_BYTE;
-		AbstractInsnNode start = array.getPrevious();
-		Integer size = readInt(start);
-		if (size == null || size < 0 || size > MAX_LITERAL_LENGTH
-				|| !(array.getNext() instanceof VarInsnNode store) || store.getOpcode() != ASTORE)
+		AbstractInsnNode length = array.getPrevious();
+		Integer size = readInt(length);
+		if (size == null || size < 0 || size > MAX_LITERAL_LENGTH)
 			return null;
-
-		int uses = 2; // ASTORE and the final ALOAD feeding the constructor.
-		int elementStore = bytes ? BASTORE : CASTORE;
-		AbstractInsnNode cursor = store.getNext();
-		// Match one uninterrupted run. Labels, branches and other uses invalidate the match.
-		while (isLoad(cursor, store.var)) {
+		AbstractInsnNode next = array.getNext();
+		int slot = next instanceof VarInsnNode store && store.getOpcode() == ASTORE ? store.var : -1;
+		AbstractInsnNode firstStore = slot < 0 ? next : next.getNext();
+		AbstractInsnNode cursor = firstStore;
+		int stores = 0;
+		// Match one uninterrupted run. Labels, branches and other array uses invalidate the match.
+		while (isArrayCopy(cursor, slot)) {
 			AbstractInsnNode indexInsn = cursor.getNext();
 			Integer index = readInt(indexInsn);
 			if (index == null || index < 0 || index >= size)
 				return null;
 			AbstractInsnNode valueInsn = indexInsn.getNext();
-			Integer value = readInt(valueInsn);
-			if (value == null || valueInsn.getNext() == null || valueInsn.getNext().getOpcode() != elementStore)
+			if (readInt(valueInsn) == null || valueInsn.getNext() == null ||
+					valueInsn.getNext().getOpcode() != (bytes ? BASTORE : CASTORE))
 				return null;
 			cursor = valueInsn.getNext().getNext();
-			uses++;
+			stores++;
 		}
-		if (!(cursor instanceof TypeInsnNode allocation) || allocation.getOpcode() != NEW || !STRING.equals(allocation.desc))
-			return null;
-		AbstractInsnNode dup = allocation.getNext();
-		if (dup == null || dup.getOpcode() != DUP || !isLoad(dup.getNext(), store.var))
-			return null;
-		if (!(dup.getNext().getNext() instanceof MethodInsnNode constructor) || constructor.getOpcode() != INVOKESPECIAL
-				|| constructor.itf || !STRING.equals(constructor.owner) || !"<init>".equals(constructor.name)
-				|| !(bytes ? "([B)V" : "([C)V").equals(constructor.desc))
-			return null;
-		char[] literal = new char[size];
-		for (cursor = store.getNext(); cursor != allocation; ) {
-			AbstractInsnNode indexInsn = cursor.getNext();
-			AbstractInsnNode valueInsn = indexInsn.getNext();
-			int index = readInt(indexInsn);
-			int value = readInt(valueInsn);
-			// The JVM narrows the value on store. Later writes to the same index take precedence.
-			literal[index] = (char) (bytes ? value & 0xff : value);
-			cursor = valueInsn.getNext().getNext();
-		}
-		return new StringArray(start, allocation, constructor, store.var, uses, new String(literal), bytes);
-	}
 
-	private static boolean isLoad(AbstractInsnNode insn, int slot) {
-		return insn instanceof VarInsnNode load && load.getOpcode() == ALOAD && load.var == slot;
+		Scratch scratch = null;
+		AbstractInsnNode input = length;
+		if (slot >= 0) {
+			if (!isNewString(cursor) || !hasOpcode(cursor.getNext(), DUP) || !isLoad(cursor.getNext().getNext(), slot))
+				return null;
+			scratch = new Scratch(length, cursor, slot, stores + 2);
+			input = cursor.getNext().getNext();
+			cursor = input.getNext();
+		} else {
+			AbstractInsnNode dup = length.getPrevious();
+			if (!hasOpcode(dup, DUP) || !isNewString(dup.getPrevious()))
+				return null;
+		}
+
+		FieldInsnNode charsetField = bytes && cursor instanceof FieldInsnNode field ? field : null;
+		Charset charset = charsetField == null ? null : standardCharset(charsetField);
+		if (charsetField != null && charset == null)
+			return null;
+		if (charsetField != null)
+			cursor = charsetField.getNext();
+		String descriptor = bytes ? (charset == null ? "([B)V" : "([B" + CHARSET_DESC + ")V") : "([C)V";
+		if (!(cursor instanceof MethodInsnNode constructor) || constructor.getOpcode() != INVOKESPECIAL ||
+				constructor.itf || !STRING.equals(constructor.owner) || !"<init>".equals(constructor.name) ||
+				!descriptor.equals(constructor.desc))
+			return null;
+		boolean useRuntimeCharset = bytes && charset == null;
+		if (useRuntimeCharset && !canEncode)
+			return null;
+
+		char[] contents = new char[size];
+		cursor = firstStore;
+		for (int i = 0; i < stores; i++) {
+			AbstractInsnNode index = cursor.getNext();
+			AbstractInsnNode value = index.getNext();
+			// The JVM narrows the value on store. Later writes to the same index take precedence.
+			int element = AsmInsnUtil.getConstIntValue(value);
+			contents[AsmInsnUtil.getConstIntValue(index)] = (char) (bytes ? element & 0xff : element);
+			cursor = value.getNext().getNext();
+		}
+
+		String literal = new String(contents);
+		if (charset != null) {
+			byte[] raw = literal.getBytes(StandardCharsets.ISO_8859_1);
+			literal = new String(raw, charset);
+			// Only fold valid input. Replacement of malformed byte sequences belongs to the target JVM.
+			if (!Arrays.equals(raw, literal.getBytes(charset)))
+				return null;
+		}
+		return new StringArray(input, constructor, scratch, literal, useRuntimeCharset);
 	}
 
 	@Nullable
-	private static Integer readInt(AbstractInsnNode insn) {
-		if (insn == null)
+	private static Charset standardCharset(FieldInsnNode field) {
+		if (field.getOpcode() != GETSTATIC || !STANDARD_CHARSETS.equals(field.owner) || !CHARSET_DESC.equals(field.desc))
 			return null;
-		return switch (insn.getOpcode()) {
-			case ICONST_M1, ICONST_0, ICONST_1, ICONST_2, ICONST_3, ICONST_4, ICONST_5 -> insn.getOpcode() - ICONST_0;
-			case BIPUSH, SIPUSH -> ((IntInsnNode) insn).operand;
-			case LDC -> ((LdcInsnNode) insn).cst instanceof Integer value ? value : null;
+		return switch (field.name) {
+			case "ISO_8859_1" -> StandardCharsets.ISO_8859_1;
+			case "US_ASCII" -> StandardCharsets.US_ASCII;
+			case "UTF_8" -> StandardCharsets.UTF_8;
+			case "UTF_16BE" -> StandardCharsets.UTF_16BE;
+			case "UTF_16LE" -> StandardCharsets.UTF_16LE;
 			default -> null;
 		};
 	}
 
-	private record StringArray(AbstractInsnNode start, TypeInsnNode allocation, MethodInsnNode constructor,
-	                           int slot, int uses, String literal, boolean bytes) {}
+	private static boolean isNewString(@Nullable AbstractInsnNode insn) {
+		return insn instanceof TypeInsnNode type && type.getOpcode() == NEW && STRING.equals(type.desc);
+	}
+
+	private static boolean hasOpcode(@Nullable AbstractInsnNode insn, int opcode) {
+		return insn != null && insn.getOpcode() == opcode;
+	}
+
+	private static boolean isArrayCopy(@Nullable AbstractInsnNode insn, int slot) {
+		return slot < 0 ? hasOpcode(insn, DUP) : isLoad(insn, slot);
+	}
+
+	private static boolean isLoad(@Nullable AbstractInsnNode insn, int slot) {
+		return insn instanceof VarInsnNode load && load.getOpcode() == ALOAD && load.var == slot;
+	}
+
+	@Nullable
+	private static Integer readInt(@Nullable AbstractInsnNode insn) {
+		return insn != null && AsmInsnUtil.isConstIntValue(insn) ? AsmInsnUtil.getConstIntValue(insn) : null;
+	}
+
+	private record Scratch(AbstractInsnNode start, AbstractInsnNode end, int slot, int uses) {}
+
+	private record StringArray(AbstractInsnNode input, MethodInsnNode constructor, @Nullable Scratch scratch,
+	                           String literal, boolean useRuntimeCharset) {}
 
 	@Nonnull
 	@Override

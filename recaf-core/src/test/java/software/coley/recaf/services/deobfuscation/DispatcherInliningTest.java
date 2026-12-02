@@ -234,6 +234,118 @@ class DispatcherInliningTest extends TransformerTestBase {
 		assertEquals(4, invokeStatic("Example", "example", "Example"));
 	}
 
+	@Test void specializesEncodedStackEdgesOutsideProtectedRanges() throws Exception {
+		assemble("""
+				.method public static example ()I {
+				    code: {
+				        iconst_0
+				        invokestatic Example.run (I)I
+				        iconst_1
+				        invokestatic Example.run (I)I
+				        iadd
+				        iconst_2
+				        invokestatic Example.run (I)I
+				        iadd
+				        ireturn
+				    }
+				}
+				.method static run (I)I {
+				    parameters: { divisor },
+				    exceptions: { { Start, EndTry, Handler, java/lang/ArithmeticException } },
+				    code: {
+				    Start:
+				        bipush 100
+				        iload divisor
+				        idiv
+				        pop
+				    EndTry:
+				        ldc 100L
+				        iload divisor
+				        iconst_1
+				        if_icmpne Second
+				        iconst_2
+				        goto Dispatch
+				    Second:
+				        iconst_3
+				    Dispatch:
+				        bipush 7
+				        ixor
+				        lookupswitch { 4: Right, 5: Left, default: Default }
+				    Right:
+				        l2i
+				        iconst_1
+				        iadd
+				        ireturn
+				    Left:
+				        l2i
+				        ireturn
+				    Default:
+				        pop2
+				        iconst_m1
+				        ireturn
+				    Handler:
+				        pop
+				        iconst_2
+				        ireturn
+				    }
+				}
+				""", false);
+		assertEquals(203, invokeStatic(CLASS_NAME, "example", CLASS_NAME));
+		var plan = List.<Class<? extends JvmClassTransformer>>of(DispatcherInliningTransformer.class);
+		transformAndApply(plan);
+		assertEquals(203, invokeStatic(CLASS_NAME, "example", CLASS_NAME));
+		String output = disassemble(true);
+		assertFalse(output.contains("lookupswitch"), output);
+		assertFalse(output.contains("ixor"), output);
+		assertTrue(output.contains("idiv"), output);
+		assertTrue(newApplier().transformJvm(plan).getTransformedClasses().isEmpty());
+	}
+
+	@Test void keepsSwitchCasesThatReallyLoop() throws Exception {
+		assemble("""
+				.method public static example ()I {
+				    code: {
+				        iconst_1
+				        istore state
+				        goto Dispatch
+				    Loop:
+				        bipush 7
+				        istore state
+				    Dispatch:
+				        iload state
+				        lookupswitch { 1: Done, 7: Loop, default: Done }
+				    Done:
+				        bipush 42
+				        ireturn
+				    }
+				}
+				""", false);
+		var plan = List.<Class<? extends JvmClassTransformer>>of(DispatcherInliningTransformer.class);
+		transformAndApply(plan);
+		assertEquals(42, invokeStatic(CLASS_NAME, "example", CLASS_NAME));
+		assertTrue(newApplier().transformJvm(plan).getTransformedClasses().isEmpty());
+
+		// A live case that repeats its selector can lose its switch, but must keep looping.
+		assemble("""
+				.method public static example ()V {
+				    code: {
+				        iconst_1
+				        istore state
+				    Dispatch:
+				        iload state
+				        lookupswitch { 1: Dispatch, default: Done }
+				    Done:
+				        return
+				    }
+				}
+				""", false);
+		transformAndApply(plan);
+		String output = disassemble(false);
+		assertFalse(output.contains("lookupswitch"), output);
+		assertTrue(output.contains("goto"), output);
+		assertTrue(newApplier().transformJvm(plan).getTransformedClasses().isEmpty());
+	}
+
 	@Test void defaultTransitionAndExceptionHandlerKeepStateAndEffects() throws Exception {
 		compileFull("Example", """
 				public class Example {

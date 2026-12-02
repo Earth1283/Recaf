@@ -200,28 +200,18 @@ public class Evaluator {
 	public boolean canEvaluate(@Nonnull String className,
 	                           @Nonnull String methodName,
 	                           @Nonnull String methodDescriptor) {
-		// Find class in the per-evaluation overrides.
-		ClassNode override = classNodeOverrides.get(className);
-		if (override != null) {
-			for (MethodNode methodNode : override.methods)
-				if (methodName.equals(methodNode.name) && methodDescriptor.equals(methodNode.desc))
-					return !AccessFlag.isAbstract(methodNode.access)
-							&& !AccessFlag.isNative(methodNode.access)
-							&& canEvaluate(methodNode);
-			return false;
-		}
+		return canEvaluate(className, methodName, methodDescriptor, null);
+	}
 
-		// Find class in the configured node provider (e.g. transformed context state).
-		if (classNodeProvider != null) {
-			ClassNode provided = classNodeProvider.apply(className);
-			if (provided != null) {
-				for (MethodNode methodNode : provided.methods)
-					if (methodName.equals(methodNode.name) && methodDescriptor.equals(methodNode.desc))
-						return !AccessFlag.isAbstract(methodNode.access)
-								&& !AccessFlag.isNative(methodNode.access)
-								&& canEvaluate(methodNode);
-				return false;
-			}
+	private boolean canEvaluate(@Nonnull String className, @Nonnull String methodName,
+	                            @Nonnull String methodDescriptor, @Nullable EvaluationContext context) {
+		// Nested calls must check the same class snapshot that they execute.
+		ClassNode provided = getProvidedNode(className, context);
+		if (provided != null) {
+			for (MethodNode methodNode : provided.methods)
+				if (methodName.equals(methodNode.name) && methodDescriptor.equals(methodNode.desc))
+					return canEvaluate(methodNode);
+			return false;
 		}
 
 		// Find class in workspace.
@@ -1064,15 +1054,7 @@ public class Evaluator {
 	 * @return {@code true} when the class can be resolved from the workspace or an override.
 	 */
 	private boolean hasClass(@Nonnull String className, @Nullable EvaluationContext context) {
-		if (context != null && context.getClassNodeOverrides().containsKey(className))
-			return true;
-		if (context == null && classNodeOverrides.containsKey(className))
-			return true;
-		if (context != null && context.getWorkspaceNodeCache().containsKey(className))
-			return true;
-		if (classNodeProvider != null && classNodeProvider.apply(className) != null)
-			return true;
-		return workspace.findClass(evaluateInternals, className) != null;
+		return getProvidedNode(className, context) != null || workspace.findClass(evaluateInternals, className) != null;
 	}
 
 	/**
@@ -2185,7 +2167,7 @@ public class Evaluator {
 
 						// Check if the method is defined in the workspace and can be evaluated.
 						String declaringClass = resolveStaticDeclaringClass(min, context);
-						if (declaringClass != null && canEvaluate(declaringClass, min.name, min.desc)) {
+						if (declaringClass != null && canEvaluate(declaringClass, min.name, min.desc, context)) {
 							EvaluationResult result = Evaluator.this.evaluate(declaringClass, min.name, min.desc, null, valueList, context);
 							switch (result) {
 								case EvaluationYieldResult yielded -> {

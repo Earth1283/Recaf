@@ -97,7 +97,8 @@ public class ReadableWorkspaceService {
 					new TransformationPhase("Decode strings and simplify control flow", 2,
 							List.of(LiteralStackSimplificationTransformer.class, SkidXorInliningTransformer.class, StaticValueCollectionTransformer.class,
 									StaticValueInliningTransformer.class, CallResultInliningTransformer.class, OpaqueConstantFoldingTransformer.class,
-									DispatcherInliningTransformer.class, OpaquePredicateFoldingTransformer.class, DeadCodeRemovingTransformer.class,
+									DispatcherInliningTransformer.class, OpaquePredicateFoldingTransformer.class, EmptyControlFlowRemovingTransformer.class,
+									DeadCodeRemovingTransformer.class,
 									LiteralArrayStringTransformer.class, VariableFoldingTransformer.class),
 							new TransformationParameters(withStringConstructorsAndInitializers(values))));
 			for (TransformationPhase phase : phases) {

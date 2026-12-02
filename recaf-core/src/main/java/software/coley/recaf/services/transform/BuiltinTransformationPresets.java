@@ -11,6 +11,7 @@ import software.coley.recaf.services.deobfuscation.transform.generic.OpaqueConst
 import software.coley.recaf.services.deobfuscation.transform.generic.OpaquePredicateFoldingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.DeadCodeRemovingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.GotoInliningTransformer;
+import software.coley.recaf.services.deobfuscation.transform.generic.LiteralArrayStringTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.LiteralStackSimplificationTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.MethodUsageCollectionTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.StaticValueCollectionTransformer;
@@ -43,7 +44,7 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(VariableFoldingTransformer.class.getName(), Map.of())),
 			6, false, TransformationPreset.ScopeMode.NONE, List.of());
 
-	/** Conservative local integer dispatcher unflattening, followed by ordinary folding and cleanup. */
+	/** Integer dispatcher unflattening, followed by ordinary folding and cleanup. */
 	public static final TransformationPreset CONTROL_FLOW_SIMPLIFICATION = new TransformationPreset(List.of(
 			new TransformationPreset.TransformerPreset(TryCatchRepairTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(LiteralStackSimplificationTransformer.class.getName(), Map.of()),
@@ -60,7 +61,7 @@ public final class BuiltinTransformationPresets {
 	/**
 	 * Broad cleanup preset for obfuscated plugins: repairs obfuscated try-catch blocks, folds algebraic
 	 * predicates and dead constant arithmetic, resolves constant-input helpers and invokedynamic bootstraps,
-	 * simplifies control flow, and prunes dead private decoy methods.
+	 * reconstructs literal strings, simplifies control flow, and prunes dead private decoy methods.
 	 */
 	public static final TransformationPreset OBFUSCATED_PLUGIN_CLEANUP = new TransformationPreset(List.of(
 			new TransformationPreset.TransformerPreset(TryCatchRepairTransformer.class.getName(), Map.of()),
@@ -79,6 +80,7 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(DeadCodeRemovingTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(GotoInliningTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(VariableFoldingTransformer.class.getName(), Map.of()),
+			new TransformationPreset.TransformerPreset(LiteralArrayStringTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(MethodUsageCollectionTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(DeadPrivateMethodRemovingTransformer.class.getName(), Map.of())),
 			6, true, TransformationPreset.ScopeMode.NONE, List.of());

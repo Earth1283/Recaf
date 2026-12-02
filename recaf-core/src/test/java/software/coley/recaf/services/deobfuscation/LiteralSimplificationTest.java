@@ -141,6 +141,54 @@ class LiteralSimplificationTest extends TransformerTestBase {
 	}
 
 	@Test
+	void reconstructsStackArraysAndKnownCharsetsWithoutInterningStrings() {
+		putClass(CLASS_NAME, node -> {
+			MethodVisitor utf8 = node.visitMethod(ACC_PUBLIC | ACC_STATIC, "example", "()Ljava/lang/String;", null, null);
+			writeStackArrayString(utf8, T_BYTE, 3, "UTF_8", 2, 0xa9, 0, 0x48, 1, 0xc3);
+			MethodVisitor chars = node.visitMethod(ACC_PUBLIC | ACC_STATIC, "chars", "()Ljava/lang/String;", null, null);
+			writeStackArrayString(chars, T_CHAR, 2, null, 1, 0x103bb, 0, 0x48);
+			MethodVisitor malformed = node.visitMethod(ACC_PUBLIC | ACC_STATIC, "malformed", "()Ljava/lang/String;", null, null);
+			writeStackArrayString(malformed, T_BYTE, 1, "UTF_8", 0, 0xff);
+			MethodVisitor defaults = node.visitMethod(ACC_PUBLIC | ACC_STATIC, "defaults", "()Ljava/lang/String;", null, null);
+			writeStackArrayString(defaults, T_BYTE, 1, null, 0, 0xe9);
+		});
+		Object malformed = invokeStatic(CLASS_NAME, "malformed", CLASS_NAME);
+		Object defaults = invokeStatic(CLASS_NAME, "defaults", CLASS_NAME);
+		var plan = List.<Class<? extends JvmClassTransformer>>of(LiteralArrayStringTransformer.class);
+		transformAndApply(plan);
+		Object first = invokeStatic(CLASS_NAME, "example", CLASS_NAME);
+		assertEquals("Hé", first);
+		assertNotSame(first, ((String) first).intern());
+		assertEquals("Hλ", invokeStatic(CLASS_NAME, "chars", CLASS_NAME));
+		assertEquals(malformed, invokeStatic(CLASS_NAME, "malformed", CLASS_NAME));
+		assertEquals(defaults, invokeStatic(CLASS_NAME, "defaults", CLASS_NAME));
+		assertEquals(1, disassemble(true).lines().filter(line -> line.contains("newarray")).count());
+	}
+
+	private static void writeStackArrayString(MethodVisitor method, int arrayType, int length,
+	                                          String charset, int... stores) {
+		method.visitTypeInsn(NEW, "java/lang/String");
+		method.visitInsn(DUP);
+		method.visitLdcInsn(length);
+		method.visitIntInsn(NEWARRAY, arrayType);
+		for (int i = 0; i < stores.length; i += 2) {
+			method.visitInsn(DUP);
+			method.visitLdcInsn(stores[i]);
+			method.visitLdcInsn(stores[i + 1]);
+			method.visitInsn(arrayType == T_BYTE ? BASTORE : CASTORE);
+		}
+		String descriptor = arrayType == T_BYTE ? "([B)V" : "([C)V";
+		if (charset != null) {
+			method.visitFieldInsn(GETSTATIC, "java/nio/charset/StandardCharsets", charset, "Ljava/nio/charset/Charset;");
+			descriptor = "([BLjava/nio/charset/Charset;)V";
+		}
+		method.visitMethodInsn(INVOKESPECIAL, "java/lang/String", "<init>", descriptor, false);
+		method.visitInsn(ARETURN);
+		method.visitMaxs(6, 0);
+		method.visitEnd();
+	}
+
+	@Test
 	void readableWorkspaceRemovesBozarArrayNoiseAfterNumericFolding() {
 		var original = assemble("""
 				.method public static example ()Ljava/lang/String; {

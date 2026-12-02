@@ -401,8 +401,7 @@ public final class TryCatchRepairUtil implements Opcodes {
 		Set<LabelNode> protectedLabels = Collections.newSetFromMap(new IdentityHashMap<>());
 		if (method.localVariables != null)
 			method.localVariables.removeIf(variable -> !retainLiveRange(variable.start, variable.end, indices, keptPrefix, protectedLabels));
-		retainLocalAnnotationRanges(method.visibleLocalVariableAnnotations, indices, keptPrefix, protectedLabels);
-		retainLocalAnnotationRanges(method.invisibleLocalVariableAnnotations, indices, keptPrefix, protectedLabels);
+		retainLocalAnnotationRanges(method, indices, keptPrefix, protectedLabels);
 		for (TryCatchBlockNode tcb : method.tryCatchBlocks) {
 			protectedLabels.add(tcb.start);
 			protectedLabels.add(tcb.end);
@@ -432,27 +431,61 @@ public final class TryCatchRepairUtil implements Opcodes {
 		return removedReal;
 	}
 
-	private static void retainLocalAnnotationRanges(@Nullable List<LocalVariableAnnotationNode> annotations,
-	                                                Map<AbstractInsnNode, Integer> indices, int[] keptPrefix,
-	                                                Set<LabelNode> protectedLabels) {
-		if (annotations == null)
-			return;
-		annotations.removeIf(annotation -> {
-			for (int i = annotation.start.size() - 1; i >= 0; i--) {
-				LabelNode start = annotation.start.get(i);
-				LabelNode end = annotation.end.get(i);
-				if (!retainLiveRange(start, end, indices, keptPrefix, protectedLabels)) {
-					annotation.start.remove(i);
-					annotation.end.remove(i);
-					annotation.index.remove(i);
-				}
-			}
-			return annotation.start.isEmpty();
-		});
+	/**
+	 * Keeps the boundary labels for annotated locals and drops their empty or invalid ranges.
+	 *
+	 * @param method
+	 * 		Method whose instructions will be pruned.
+	 * @param indices
+	 * 		Original instruction indices.
+	 * @param keptPrefix
+	 * 		Number of retained executable instructions before each index.
+	 * @param protectedLabels
+	 * 		Labels the caller will retain, updated with the boundaries of surviving ranges.
+	 *
+	 * @return Whether any local type annotation range was removed.
+	 */
+	public static boolean retainLocalAnnotationRanges(@Nonnull MethodNode method,
+	                                                  @Nonnull Map<? extends AbstractInsnNode, Integer> indices,
+	                                                  @Nonnull int[] keptPrefix, @Nonnull Set<? super LabelNode> protectedLabels) {
+		boolean changed = retainLocalAnnotationRanges(method.visibleLocalVariableAnnotations, indices, keptPrefix, protectedLabels);
+		changed |= retainLocalAnnotationRanges(method.invisibleLocalVariableAnnotations, indices, keptPrefix, protectedLabels);
+		return changed;
 	}
 
-	private static boolean retainLiveRange(LabelNode start, LabelNode end, Map<AbstractInsnNode, Integer> indices,
-	                                       int[] keptPrefix, Set<LabelNode> protectedLabels) {
+	private static boolean retainLocalAnnotationRanges(@Nullable List<LocalVariableAnnotationNode> annotations,
+	                                                   Map<? extends AbstractInsnNode, Integer> indices,
+	                                                   int[] keptPrefix, Set<? super LabelNode> protectedLabels) {
+		if (annotations == null)
+			return false;
+		boolean changed = false;
+		for (LocalVariableAnnotationNode annotation : annotations) {
+			int size = annotation.start.size();
+			int kept = 0;
+			for (int i = 0; i < size; i++) {
+				LabelNode start = annotation.start.get(i);
+				LabelNode end = annotation.end.get(i);
+				if (!retainLiveRange(start, end, indices, keptPrefix, protectedLabels))
+					continue;
+				if (kept != i) {
+					annotation.start.set(kept, start);
+					annotation.end.set(kept, end);
+					annotation.index.set(kept, annotation.index.get(i));
+				}
+				kept++;
+			}
+			if (kept != size) {
+				annotation.start.subList(kept, size).clear();
+				annotation.end.subList(kept, size).clear();
+				annotation.index.subList(kept, size).clear();
+				changed = true;
+			}
+		}
+		return annotations.removeIf(annotation -> annotation.start.isEmpty()) || changed;
+	}
+
+	private static boolean retainLiveRange(LabelNode start, LabelNode end, Map<? extends AbstractInsnNode, Integer> indices,
+	                                       int[] keptPrefix, Set<? super LabelNode> protectedLabels) {
 		Integer from = indices.get(start);
 		Integer to = indices.get(end);
 		if (from == null || to == null || keptPrefix[from] >= keptPrefix[to])

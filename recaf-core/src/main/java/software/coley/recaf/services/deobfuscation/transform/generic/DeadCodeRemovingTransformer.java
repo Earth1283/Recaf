@@ -15,6 +15,7 @@ import software.coley.recaf.services.transform.JvmClassTransformer;
 import software.coley.recaf.services.transform.JvmTransformerContext;
 import software.coley.recaf.services.transform.TransformationException;
 import software.coley.recaf.util.AsmInsnUtil;
+import software.coley.recaf.util.bytecode.TryCatchRepairUtil;
 import software.coley.recaf.util.collect.primitive.Int2ObjectMap;
 import software.coley.recaf.workspace.model.Workspace;
 import software.coley.recaf.workspace.model.bundle.JvmClassBundle;
@@ -109,6 +110,8 @@ public class DeadCodeRemovingTransformer implements JvmClassTransformer {
 				catchHasKeptNode[i] = start == null || finish == null || start >= finish || keptPrefix[finish] > keptPrefix[start + 1];
 			}
 
+			dirty |= TryCatchRepairUtil.retainLocalAnnotationRanges(method, labelIndices, keptPrefix, protectedLabels);
+
 			// Prune any instructions not visited.
 			// Removing an instruction invalidates InsnList's index cache. Walk the snapshot so each
 			// removal stays constant-time instead of rebuilding that cache for every dead instruction.
@@ -121,7 +124,7 @@ public class DeadCodeRemovingTransformer implements JvmClassTransformer {
 					if (i == end && insn.getType() == AbstractInsnNode.LABEL)
 						continue;
 
-					// Keep try-catch labels for now.
+					// Keep exception table and live local type annotation boundaries.
 					if (insn.getType() == AbstractInsnNode.LABEL && protectedLabels.contains(insn))
 						continue;
 
