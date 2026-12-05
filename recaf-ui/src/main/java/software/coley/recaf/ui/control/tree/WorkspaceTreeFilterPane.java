@@ -6,19 +6,24 @@ import jakarta.annotation.Nonnull;
 import javafx.beans.property.ObjectProperty;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleObjectProperty;
+import javafx.geometry.Pos;
 import javafx.scene.control.TextField;
+import javafx.scene.control.ToggleButton;
+import javafx.scene.control.Tooltip;
 import javafx.scene.control.TreeItem;
 import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.HBox;
 import org.kordamp.ikonli.carbonicons.CarbonIcons;
 import software.coley.recaf.path.ClassPathNode;
 import software.coley.recaf.path.DirectoryPathNode;
 import software.coley.recaf.path.FilePathNode;
 import software.coley.recaf.path.PathNode;
-import software.coley.recaf.ui.control.BoundToggleIcon;
+import software.coley.recaf.ui.control.ActionButton;
 import software.coley.recaf.ui.control.FontIconView;
 import software.coley.recaf.ui.control.PathNodeTree;
 import software.coley.recaf.util.Lang;
 
+import java.util.Locale;
 import java.util.function.Predicate;
 
 /**
@@ -41,17 +46,36 @@ public class WorkspaceTreeFilterPane extends BorderPane {
 	 * 		Tree to filter.
 	 */
 	public WorkspaceTreeFilterPane(@Nonnull PathNodeTree tree) {
-		BoundToggleIcon toggleSensitivity = new BoundToggleIcon(new FontIconView(CarbonIcons.LETTER_CC), caseSensitivity).withTooltip("misc.casesensitive");
-		toggleSensitivity.getStyleClass().addAll(Styles.BUTTON_ICON, Styles.ACCENT, Styles.FLAT, Styles.SMALL);
-		textField.rightProperty().set(toggleSensitivity);
+		ToggleButton toggleSensitivity = new ToggleButton();
+		toggleSensitivity.setGraphic(new FontIconView(CarbonIcons.LETTER_CC));
+		toggleSensitivity.selectedProperty().bindBidirectional(caseSensitivity);
+		toggleSensitivity.accessibleTextProperty().bind(Lang.getBinding("misc.casesensitive"));
+		Tooltip sensitivityTooltip = new Tooltip();
+		sensitivityTooltip.textProperty().bind(toggleSensitivity.accessibleTextProperty());
+		toggleSensitivity.setTooltip(sensitivityTooltip);
+		toggleSensitivity.getStyleClass().addAll(Styles.BUTTON_ICON, Styles.FLAT, Styles.SMALL);
+
+		ActionButton clear = new ActionButton(CarbonIcons.CLOSE, () -> {
+			textField.requestFocus();
+			textField.clear();
+		}).withTooltip("workspace.filter-clear");
+		clear.getStyleClass().addAll(Styles.BUTTON_ICON, Styles.FLAT, Styles.SMALL);
+		clear.accessibleTextProperty().bind(Lang.getBinding("workspace.filter-clear"));
+		clear.visibleProperty().bind(textField.textProperty().isNotEmpty());
+		clear.managedProperty().bind(clear.visibleProperty());
+		HBox controls = new HBox(clear, toggleSensitivity);
+		controls.setAlignment(Pos.CENTER);
+		textField.rightProperty().set(controls);
 
 		textField.promptTextProperty().bind(Lang.getBinding("workspace.filter-prompt"));
+		textField.accessibleTextProperty().bind(textField.promptTextProperty());
 		setCenter(textField);
 		getStyleClass().add(PANE_STYLE_CLASS);
 		textField.getStyleClass().add(TEXT_STYLE_CLASS);
 
 		textField.textProperty().addListener((ob, old, cur) -> update(tree));
 		caseSensitivity.addListener((ob, old, cur) -> update(tree));
+		tree.rootProperty().addListener((ob, old, cur) -> update(tree));
 	}
 
 	/**
@@ -71,7 +95,10 @@ public class WorkspaceTreeFilterPane extends BorderPane {
 	}
 
 	private void update(@Nonnull PathNodeTree tree) {
-		if (!(tree.getRoot() instanceof WorkspaceTreeNode root)) return;
+		if (!(tree.getRoot() instanceof WorkspaceTreeNode root)) {
+			currentPredicate.set(null);
+			return;
+		}
 
 		ObjectProperty<Predicate<TreeItem<PathNode<?>>>> rootPredicate = root.predicateProperty();
 		if (textField.getText().isEmpty()) {
@@ -89,7 +116,7 @@ public class WorkspaceTreeFilterPane extends BorderPane {
 		String path = switch (node) {
 			case DirectoryPathNode directoryNode -> directoryNode.getValue();
 			case ClassPathNode classPathNode -> classPathNode.getValue().getName();
-			case FilePathNode classPathNode -> classPathNode.getValue().getName();
+			case FilePathNode filePathNode -> filePathNode.getValue().getName();
 			case null, default -> null;
 		};
 
@@ -105,6 +132,6 @@ public class WorkspaceTreeFilterPane extends BorderPane {
 		// to the text-field input.
 		return caseSensitivity.get() ?
 				path.contains(textField.getText()) :
-				path.toLowerCase().contains(textField.getText().toLowerCase());
+				path.toLowerCase(Locale.ROOT).contains(textField.getText().toLowerCase(Locale.ROOT));
 	}
 }

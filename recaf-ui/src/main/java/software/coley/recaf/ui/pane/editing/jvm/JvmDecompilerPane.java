@@ -123,11 +123,10 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 		new JvmDecompilerPaneConfigurator(toolsContainer, decompileConfig, decompiler, javacTarget, javacDownsampleTarget, javacDebug, decompilerManager);
 		new JvmClassInfoProvider(toolsContainer, this);
 		installToolsContainer(toolsContainer);
-		installSourceViewControls();
 
 		// Setup JVM-specific keybindings.
 		setOnKeyPressed(e -> {
-			if (isSimplifiedFlow() || isInspectingBytecode())
+			if (isInspectingBytecode())
 				return;
 			if (keys.getSave().match(e)) {
 				save();

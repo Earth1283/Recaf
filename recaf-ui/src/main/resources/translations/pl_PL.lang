@@ -14,6 +14,9 @@ menu.file.addtoworkspace=Dodaj do obszaru roboczego
 menu.file.decompileall=Zdekompiluj wszystkie klasy
 menu.file.decompileall.path=Ścieżka wyjściowa
 menu.file.openworkspace=Otwórz obszar roboczy
+menu.file.openfile=Otwórz plik…
+menu.file.openfolder=Otwórz folder…
+menu.file.openwithlibraries=Otwórz z bibliotekami…
 menu.file.openurl=Otwórz z URL
 menu.file.exportapp=Eksportuj aplikację
 menu.file.exportworkspace=Eksportuj konfigurację obszaru roboczego
@@ -46,6 +49,8 @@ menu.edit.changeversion.up=Uaktualnij
 menu.edit.changeversion.down=Wsteczna kompatybilność
 menu.export.class=Eksportuj klasę
 menu.help=Pomoc
+menu.help.jvm-reference=Dokumentacja JVM
+menu.help.shortcuts=Skróty klawiszowe
 menu.help.discord=Discord
 menu.help.docs=Dokumentacja użytkownika online
 menu.help.docsdev=Dokumentacja programisty online
@@ -292,10 +297,20 @@ wizard.currentworkspace=Aktualny obszar roboczy
 # Panele
 ## Powitanie
 welcome.title=Witaj
+welcome.open.description=Otwórz plik JAR, APK, plik klasy lub folder, aby przejrzeć jego zawartość.
+welcome.open.drop=Możesz też przeciągnąć tutaj pliki lub foldery.
+welcome.open.loading=Otwieranie obszaru roboczego…
+welcome.learn.tutorial=Wypróbuj samouczek
+welcome.learn.guide=Podręcznik użytkownika
+welcome.recent=Ostatnie obszary robocze
+welcome.norecent=Brak ostatnich obszarów roboczych
 
 ## Obszar roboczy
 workspace.title=Obszar roboczy
-workspace.filter-prompt=Filtruj: Nazwa klasy/pliku...
+workspace.filter-prompt=Filtruj według nazwy
+workspace.filter-clear=Wyczyść filtr obszaru roboczego
+workspace.filter-empty=Brak pasujących klas lub plików
+workspace.toggle-panel=Przełącz panel obszaru roboczego
 workspace.info=Informacje
 
 ## Dołącz

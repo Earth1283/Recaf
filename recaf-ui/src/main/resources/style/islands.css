@@ -21,6 +21,15 @@
 }
 .workspace-toolbar .menu-bar { -fx-background-color: transparent; }
 .workspace-toolbar .menu { -fx-padding: 4 7; }
+.workspace-toolbar:compact .menu-bar > .container > .menu-button {
+    -fx-padding: 4 5;
+}
+.workspace-toolbar:compact .menu-bar > .container > .menu-button > .label {
+    -fx-font-size: 0.9em;
+}
+.workspace-toolbar:compact .menu-bar > .container > .menu-button > .arrow-button > .arrow {
+    -fx-min-width: 0;
+}
 .workspace-search {
     -fx-font-size: 12px;
     -fx-padding: 3 8;
@@ -72,4 +81,96 @@
 .workspace-tool-stripe .button:hover { -fx-background-color: -color-bg-subtle; }
 .workspace-tool-stripe .button:focused {
     -fx-background-color: -color-accent-subtle;
+}
+
+.welcome-pane,
+.welcome-pane > .scroll-pane,
+.welcome-pane > .scroll-pane > .viewport {
+    -fx-background-color: -color-bg-overlay;
+    -fx-background-insets: 0;
+}
+.welcome-content {
+    -fx-padding: 23 24 28;
+}
+.welcome-title {
+    -fx-font-size: 2.15em;
+    -fx-font-weight: bold;
+}
+.welcome-version {
+    -fx-text-fill: -color-fg-muted;
+    -fx-font-size: 0.85em;
+}
+.welcome-import {
+    -fx-background-color: -color-bg-default;
+    -fx-background-radius: 8;
+    -fx-border-color: -color-border-default;
+    -fx-border-radius: 8;
+    -fx-padding: 16 18;
+}
+.welcome-import:drag-over {
+    -fx-background-color: -color-accent-subtle;
+    -fx-border-color: -color-accent-fg;
+}
+.welcome-open-title {
+    -fx-font-size: 1.35em;
+    -fx-font-weight: bold;
+}
+.welcome-section-title,
+.welcome-recent-name {
+    -fx-font-weight: bold;
+}
+.welcome-secondary {
+    -fx-text-fill: -color-fg-muted;
+    -fx-font-size: 0.9em;
+}
+.welcome-help .hyperlink {
+    -fx-padding: 4 2;
+}
+.welcome-recents {
+    -fx-background-color: -color-bg-default;
+    -fx-background-radius: 6;
+    -fx-padding: 3;
+}
+.welcome-recents-empty {
+    -fx-padding: 10;
+}
+.welcome-recent-entry {
+    -fx-alignment: center-left;
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-background-radius: 4;
+    -fx-border-radius: 4;
+    -fx-padding: 6 10;
+}
+.welcome-recent-entry:hover {
+    -fx-background-color: -color-bg-subtle;
+}
+.welcome-recent-entry:pressed,
+.welcome-recent-entry:focused {
+    -fx-background-color: -color-accent-subtle;
+}
+.welcome-recent-entry:focused {
+    -fx-border-color: -color-accent-fg;
+}
+
+.workspace-explorer .workspace-filter-pane {
+    -fx-padding: 6 5;
+    -fx-border-width: 0 0 1px 0;
+}
+.workspace-filter-pane .workspace-filter-text {
+    -fx-border-color: -color-border-default;
+    -fx-border-width: 1px;
+    -fx-border-radius: 5;
+    -fx-background-radius: 5;
+}
+.workspace-filter-pane .workspace-filter-text:focused {
+    -fx-border-color: -color-accent-fg;
+}
+.workspace-filter-pane .toggle-button:selected {
+    -fx-background-color: -color-accent-subtle;
+}
+.workspace-filter-empty {
+    -fx-text-fill: -color-fg-muted;
+    -fx-text-alignment: center;
+    -fx-padding: 12;
 }

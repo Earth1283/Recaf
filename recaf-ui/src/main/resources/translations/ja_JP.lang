@@ -21,6 +21,9 @@ menu.file.addtoworkspace=ワークスペースに追加
 menu.file.decompileall=全てのクラスを逆コンパイル
 menu.file.decompileall.path=出力パス:
 menu.file.openworkspace=ワークスペースを開く
+menu.file.openfile=ファイルを開く…
+menu.file.openfolder=フォルダーを開く…
+menu.file.openwithlibraries=ライブラリとともに開く…
 menu.file.openurl=URL から開く
 menu.file.exportapp=アプリケーションをエクスポート
 menu.file.exportworkspace=ワークスペースの設定をエクスポート
@@ -59,6 +62,8 @@ menu.export.files=すべてのファイルをエクスポート
 menu.export.package=パッケージをエクスポート
 menu.export.directory=ディレクトリをエクスポート
 menu.help=ヘルプ
+menu.help.jvm-reference=JVM リファレンス
+menu.help.shortcuts=キーボードショートカット
 menu.help.discord=Discord
 menu.help.docs=オンラインのユーザ向けドキュメント
 menu.help.docsdev=オンラインの開発者向けドキュメント
@@ -317,10 +322,20 @@ dialog.error.attach.content=エラーの内容:
 ##### Panels
 ## Welcome
 welcome.title=ようこそ
+welcome.open.description=JAR、APK、クラスファイル、フォルダーを開いて内容を確認できます。
+welcome.open.drop=ファイルやフォルダーをここにドロップして開くこともできます。
+welcome.open.loading=ワークスペースを開いています…
+welcome.learn.tutorial=チュートリアルを試す
+welcome.learn.guide=ユーザーガイド
+welcome.recent=最近のワークスペース
+welcome.norecent=最近開いたワークスペースはありません
 
 ## Workspace
 workspace.title=ワークスペース
-workspace.filter-prompt=フィルタ: クラスやファイルの名前を入力してください…
+workspace.filter-prompt=名前で絞り込む
+workspace.filter-clear=ワークスペースのフィルターを解除
+workspace.filter-empty=一致するクラスやファイルがありません
+workspace.toggle-panel=ワークスペースパネルを切り替え
 workspace.info=情報
 workspace.info-progress=ワークスペースの内容を解析しています…
 

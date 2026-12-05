@@ -9,19 +9,22 @@ import javafx.collections.ObservableList;
 import javafx.scene.Node;
 import javafx.scene.control.Menu;
 import javafx.scene.control.MenuItem;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyCodeCombination;
+import javafx.scene.input.KeyCombination;
 import javafx.stage.Stage;
 import org.kordamp.ikonli.carbonicons.CarbonIcons;
 import org.slf4j.Logger;
 import software.coley.recaf.analytics.logging.Logging;
 import software.coley.recaf.services.window.WindowManager;
 import software.coley.recaf.services.workspace.WorkspaceManager;
+import software.coley.recaf.ui.WorkspaceOpenActions;
 import software.coley.recaf.ui.config.BindingHint;
 import software.coley.recaf.ui.config.KeybindingConfig;
 import software.coley.recaf.ui.config.RecentFilesConfig;
 import software.coley.recaf.ui.control.ClosableActionMenuItem;
 import software.coley.recaf.ui.control.FontIconView;
 import software.coley.recaf.ui.control.popup.OpenUrlPopup;
-import software.coley.recaf.ui.docking.DockingManager;
 import software.coley.recaf.ui.pane.WorkspaceBuilderPane;
 import software.coley.recaf.ui.window.JarComparisonWindow;
 import software.coley.recaf.ui.window.RecafScene;
@@ -67,7 +70,7 @@ public class FileMenu extends WorkspaceAwareMenu {
 	                @Nonnull PathLoadingManager pathLoadingManager,
 	                @Nonnull PathExportingManager pathExportingManager,
 	                @Nonnull Instance<OpenUrlPopup> openUrlProvider,
-	                @Nonnull DockingManager dockingManager,
+	                @Nonnull WorkspaceOpenActions workspaceOpenActions,
 	                @Nonnull WindowManager windowManager,
 	                @Nonnull RecentFilesConfig recentFilesConfig,
 	                @Nonnull KeybindingConfig keybindingConfig) {
@@ -99,9 +102,15 @@ public class FileMenu extends WorkspaceAwareMenu {
 
 		MenuItem itemQuit = action("menu.file.quit", CarbonIcons.CLOSE, this::quit);
 		ObservableList<MenuItem> items = getItems();
-		items.add(action("menu.file.openworkspace", CarbonIcons.FOLDER_ADD, this::openWorkspace));
+		MenuItem itemOpenFile = action("menu.file.openfile", CarbonIcons.DOCUMENT_ADD, workspaceOpenActions::openFile);
+		itemOpenFile.setAccelerator(new KeyCodeCombination(KeyCode.O, KeyCombination.SHORTCUT_DOWN));
+		itemOpenFile.disableProperty().bind(workspaceOpenActions.loadingProperty());
+		MenuItem itemOpenFolder = action("menu.file.openfolder", CarbonIcons.FOLDER_ADD, workspaceOpenActions::openFolder);
+		itemOpenFolder.disableProperty().bind(workspaceOpenActions.loadingProperty());
+		MenuItem itemBuilder = action("menu.file.openwithlibraries", CarbonIcons.WORKSPACE_IMPORT, workspaceOpenActions::openBuilder);
+		itemBuilder.disableProperty().bind(workspaceOpenActions.loadingProperty());
+		items.addAll(itemOpenFile, itemOpenFolder, itemBuilder, menuRecent, separator());
 		items.add(itemAddToWorkspace);
-		items.add(menuRecent);
 		items.add(action("menu.file.attach", CarbonIcons.DEBUG, this::openAttach));
 		items.add(action("menu.file.openurl", CarbonIcons.ATTACHMENT, this::openUrl));
 		items.add(action("jarcompare.title", CarbonIcons.COMPARE, this::openJarComparison));
@@ -187,20 +196,6 @@ public class FileMenu extends WorkspaceAwareMenu {
 				menuRecent.getItems().add(new ClosableActionMenuItem(title, graphic, remove, remove));
 			}
 		}
-	}
-
-	/**
-	 * Display the workspace wizard.
-	 */
-	private void openWorkspace() {
-		RecafStage stage = new RecafStage().hideOnEscape();
-		windowManager.registerAnonymous(stage);
-		WorkspaceBuilderPane root = new WorkspaceBuilderPane(pathLoadingManager, recentFilesConfig, () -> FxThreadUtil.run(stage::close));
-		stage.titleProperty().bind(Lang.getBinding("dialog.title.create-workspace"));
-		stage.setScene(new RecafScene(root));
-		stage.setMinWidth(650);
-		stage.setMinHeight(400);
-		stage.show();
 	}
 
 	/**

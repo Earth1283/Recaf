@@ -1,32 +1,39 @@
-# Recaf [![Discord](https://dcbadge.limes.pink/api/server/https://discord.gg/Bya5HaA?style=flat)](https://discord.gg/Bya5HaA) [![codecov](https://codecov.io/gh/Col-E/Recaf/graph/badge.svg?token=N8GslpI1lL)](https://codecov.io/gh/Col-E/Recaf)  ![downloads](https://img.shields.io/github/downloads/Col-E/Recaf/total.svg) [![Contributions welcome](https://img.shields.io/badge/contributions-welcome-brightgreen.svg?style=flat)](CONTRIBUTING.md)
+# Recaf
 
-![Recaf 4.X user interface](recaf.png)
+> The modern Java bytecode editor adapted for annoying Minecraft plugins.
 
-A versatile and easy to use Java and Android bytecode editor. Recaf makes working with compiled Java applications easier. Explore unfamiliar code, analyze obfuscated applications, modify classes without their original source, and export your changes, all through a familiar IDE-like interface.
+This fork builds on Recaf’s Java and Android editing tools with plugin-aware navigation, static bytecode analysis, and side-by-side JAR comparison. [Upstream Recaf by Col-E](https://github.com/Col-E/Recaf)
 
-## Download
+## What this fork adds
 
-- [Launcher](https://github.com/Col-E/Recaf-Launcher)
-  - Pulls snapshot releases from GitHub CI runs, ensuring you have the most up-to-date releases.
-  - Usage & instructions for the launcher can be found on the launcher repo.
-- [Snapshot releases](https://github.com/Col-E/Recaf-Launcher/blob/master/MANUAL.md)
-  - See [CI actions](https://github.com/Col-E/Recaf/actions/workflows/build.yml) for release artifacts.
-- [Independent releases](https://github.com/Col-E/Recaf/releases)
+- **Minecraft plugin navigation.** Jump from a plugin’s manifest to lifecycle hooks, event handlers, and commands. Open **Analysis → Minecraft plugin → Plugin navigator** for Bukkit, Spigot, Paper, BungeeCord, and Velocity plugins. The same menu offers security triage for reviewing findings in context. [Minecraft plugin guide](docs/minecraft-plugins.md)
+- **Static flow analysis.** Follow possible calls in the plugin execution explorer, trace how inputs influence values and branches, and preview cleanup of dispatcher switches and opaque predicates under **Analysis → Deobfuscation → Simplify control flow**. [Static exploration guide](docs/static-exploration.md)
+- **Bytecode investigation.** Inspect embedded JARs, dynamic call sites, string helpers, and obfuscator fingerprints under **Analysis → Bytecode investigation**. Follow a method’s dependencies with a backward slice or open a separate readable workspace with generated aliases. [Bytecode investigation guide](docs/bytecode-investigation.md)
+- **Decompiler recovery and source export.** Choose **Automatic** to try CFR with fallback to Vineflower and, where applicable, Procyon. Failed decompilations show bytecode diagnostics in the editor. **Decompile all classes** writes a source ZIP with a report on partial or skipped results. [Decompiler and export guide](docs/minecraft-plugins.md#decompiler-view)
+- **JAR comparison and assembler improvements.** Use **File → Compare JARs** to see changes to classes, methods, and resources side by side. Strict mode includes exact JVM string value changes. The assembler adds operand-aware completion, opcode hints, and label renaming.
+- **A simpler workspace.** Open files or folders from the welcome screen, reopen recents with their libraries, and filter classes and files at the top of the workspace tree. Use **Ctrl+O** on Windows and Linux or **Cmd+O** on macOS to open a file. Press **Shift** twice to open **Find in workspace**.
+- **Built-in MCP server.** Use a compatible client to browse, search, and decompile the current workspace. Recaf exposes the server over stdio or HTTP and lists available tools in its MCP settings. [MCP server guide](docs/mcp.md)
 
-## Features
+## Get started
+
+Install **Java 25** and download the JAR for your platform. The fork packages Windows x86-64, Linux x86-64, and both Intel and Apple silicon macOS builds. [Fork nightly downloads](https://github.com/Earth1283/Recaf/releases/tag/nightly)
+
+Run `java -jar "path/to/your/recaf.jar"` with the path to the downloaded JAR, then choose **Open file**, **Open folder**, or **Open with libraries**. You can also drop files onto the welcome screen or choose **Try the tutorial**. Build from source to try changes in your local checkout. [Build instructions](#development-setup)
+
+![Recaf workspace](recaf.png)
+
+## Recaf fundamentals
 
 <details>
 <summary><strong>Decompile and explore Java applications</strong></summary>
 Navigate compiled applications using a familiar, IDE-like interface.
 
-- Switch between multiple configurable Java decompilers: CFR, Procyon, Fernflower
+- Switch between configurable Java decompilers including CFR, Procyon, and Vineflower.
     - Each decompiler can be fully configured via the config menu. If you're lost, just use the config window's search bar and type in the name of the decompiler you want to tweak.
 - Search for strings, constants, class references, methods, and bytecode instruction patterns.
-- Compare two versions of a JAR from **File → Compare JARs**. Inspect added, removed, and changed classes, methods, and resources side by side. Turn on **Strict mode** to include exact JVM string value changes.
-- Navigate thorugh Java applications like you would with an IDE.
+- Navigate through Java applications like you would with an IDE.
     - Control + left click or press F3 to jump to referenced classes, fields, and methods.
     - Left/Right + Alt to jump between recently visited locations.
-    - Control + G to quickly find classes, members, or file content in an opened application.
     - Everything else is accessible via context-sensitive right click menus.
         - Click on a class? Get shown operations for the class.
         - Click on a method? Get shown operations for the method.
@@ -82,28 +89,25 @@ Recaf exposes all of its functionality through modular API's. You can write a sc
 - For scripts, see [Scripts](https://recaf.coley.software/dev/plugins-and-scripts/scripts.html) in the documentation.
 - For CLI usage, see [Running](https://recaf.coley.software/dev/arch/running.html)
 - The gist, make the script then use `java -jar recaf.jar --input <app> --script <script.java>`
-- Looking to automate workflows with AI? Recaf has a built-in [MCP server](docs/mcp.md). Run it headless with `--headless --mcp`, or attach agents to a running UI with `--mcp-http`.
 </details>
-
-A complete list of features can be found in the [user guide](https://recaf.coley.software/user/index.html).
 
 ## Documentation
 
-- [User guide](https://recaf.coley.software/user/index.html): Covers functionality, configuration, and usage.
-- [Developer guide](https://recaf.coley.software/dev/index.html): Covers architecture, scripting, plugins, and APIs.
-- [Static exploration](docs/static-exploration.md): This fork's dispatcher simplification, backward input tracing, and visual plugin execution explorer.
-- [Discord](https://discord.gg/Bya5HaA): Community discussion, support, and hangout.
+- Learn the core editor, configuration, and workspace features in the [upstream user guide](https://recaf.coley.software/user/index.html).
+- Read about architecture, scripting, plugins, and APIs in the [upstream developer guide](https://recaf.coley.software/dev/index.html).
+- See benchmark workloads and results in the [decompilation measurements](docs/performance-decompilation.md) and [deobfuscation measurements](docs/performance-deobfuscation.md).
+- Find community discussion and support on [Recaf Discord](https://discord.gg/Bya5HaA).
 
 ## Development Setup
 
-Clone the repository via `git clone https://github.com/Col-E/Recaf.git`
+Clone this fork and build with JDK 25.
 
-Open the project in an IDE or generate the build with gradle.
+```sh
+git clone https://github.com/Earth1283/Recaf.git
+cd Recaf
+TARGET_VERSION=25 ./gradlew :recaf-ui:shadowJar
+```
 
-**IDE**:
-1. Import the project from the `build.gradle` file
-2. Create a run configuration with the main class `software.coley.recaf.Main`
+On Windows PowerShell, set `$env:TARGET_VERSION = '25'` and run `.\gradlew.bat :recaf-ui:shadowJar`.
 
-**Without IDE**:
-1. Run `gradlew build`
-    - Output will be located at: `recaf-ui/build/libs/recaf-ui-{VERSION}-all.jar`
+The executable JAR is written to `recaf-ui/build/libs/recaf-ui-4.0.0-SNAPSHOT-all.jar`. To run from an IDE, import `build.gradle` with the same JDK and Gradle environment and use `software.coley.recaf.Main` as the main class. [Contributing guide](CONTRIBUTING.md)

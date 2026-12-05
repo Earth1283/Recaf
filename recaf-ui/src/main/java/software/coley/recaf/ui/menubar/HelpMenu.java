@@ -22,6 +22,7 @@ import java.net.URI;
 
 import static software.coley.recaf.util.Lang.getBinding;
 import static software.coley.recaf.util.Menus.action;
+import static software.coley.recaf.util.Menus.menu;
 
 /**
  * Help menu component for {@link MainMenu}.
@@ -60,6 +61,15 @@ public class HelpMenu extends Menu {
 		getItems().add(action("menu.help.github", CarbonIcons.LOGO_GITHUB, this::openGithub));
 		getItems().add(action("menu.help.issues", CarbonIcons.LOGO_GITHUB, this::openGithubIssues));
 		getItems().add(action("menu.help.discord", Icons.DISCORD, this::openDiscord));
+		getItems().add(action("welcome.links.home", Icons.LOGO, () -> browse("https://recaf.coley.software/home.html")));
+
+		String jvmSpec = "https://docs.oracle.com/javase/specs/jvms/se25/html/";
+		Menu reference = menu("menu.help.jvm-reference", CarbonIcons.NOTEBOOK_REFERENCE);
+		reference.getItems().addAll(
+				action("welcome.links.jvms", Icons.DUKE_THUMBS, () -> browse(jvmSpec + "index.html")),
+				action("welcome.links.jvms.class", Icons.DUKE_TUMBLE, () -> browse(jvmSpec + "jvms-4.html")),
+				action("welcome.links.jvms.instructions", Icons.DUKE_THINK, () -> browse(jvmSpec + "jvms-6.html")));
+		getItems().add(reference);
 	}
 
 	/**

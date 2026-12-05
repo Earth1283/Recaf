@@ -21,6 +21,9 @@ menu.file.addtoworkspace=添加到工作空间
 menu.file.decompileall=反编译所有类
 menu.file.decompileall.path=导出路径:
 menu.file.openworkspace=打开工作空间
+menu.file.openfile=打开文件…
+menu.file.openfolder=打开文件夹…
+menu.file.openwithlibraries=添加库后打开…
 menu.file.openurl=从URL打开
 menu.file.exportapp=导出应用
 menu.file.exportworkspace=导出工作空间配置
@@ -61,6 +64,7 @@ menu.export.files=导出文件
 menu.export.package=导出包
 menu.export.directory=导出目录
 menu.help=帮助
+menu.help.jvm-reference=JVM 参考资料
 menu.help.discord=Discord
 menu.help.docs=在线用户文档
 menu.help.docsdev=在线开发者文档
@@ -333,6 +337,12 @@ dialog.error.attach.content=错误为:
 ##### Panels
 ## Welcome
 welcome.title=欢迎
+welcome.open.description=打开 JAR、APK、类文件或文件夹以浏览其内容。
+welcome.open.drop=也可以将文件或文件夹拖到此处。
+welcome.open.loading=正在打开工作区…
+welcome.learn.tutorial=试用教程
+welcome.learn.guide=用户指南
+welcome.recent=最近的工作区
 welcome.links=链接
 welcome.links.home=Recaf:主页
 welcome.links.docs-user=用户文档
@@ -350,7 +360,10 @@ welcome.norecent=没有最近工作区
 
 ## Workspace
 workspace.title=工作区
-workspace.filter-prompt=过滤:类/文件名...
+workspace.filter-prompt=按名称筛选
+workspace.filter-clear=清除工作区筛选条件
+workspace.filter-empty=没有匹配的类或文件
+workspace.toggle-panel=切换工作区面板
 workspace.info=信息
 workspace.info-progress=分析工作区内容...
 
@@ -385,11 +398,6 @@ java.parse-state.new-progress-details=已进行更改,正在进行新的解析.\
 java.parse-state.none=没有要解析的内容
 java.decompile-failure=类反编译失败.一些选项:\n- 切换反编译器\n- 在汇编器或其他视图中打开类\n- 尝试反混淆类并再次尝试
 java.decompile-failure.brief=类反编译失败
-java.flow-preview.toggle=简化控制流
-java.flow-preview.tooltip=在只读 Java 源码中预览简化后的控制流。
-java.flow-preview.unsaved=保存或撤销源码修改后即可预览。
-java.flow-preview.no-changes=未显示控制流变更
-java.flow-preview.changed=已简化的方法数：%s
 java.savewitherrors=看起来这是您第一次进行导致错误的更改.\n这些通常是由于反编译代码在语义上不是正确的Java.\n您必须在保存更改之前解决这些错误.\n\n一些建议:\n - 在'配置'或右下角(i)中更改反编译器\n - 将鼠标悬停在红色错误框上,或点击顶部的错误框查看错误内容\n - 使用汇编器而不是重新编译来进行更改
 java.savewitherrors.title=关于重新编译错误
 java.decompiler=反编译器

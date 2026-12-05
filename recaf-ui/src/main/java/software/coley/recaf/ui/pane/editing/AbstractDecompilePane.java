@@ -13,8 +13,6 @@ import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.MenuButton;
 import javafx.scene.control.MenuItem;
-import javafx.scene.control.ToggleButton;
-import javafx.scene.control.Tooltip;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
@@ -35,7 +33,6 @@ import software.coley.recaf.info.JvmClassInfo;
 import software.coley.recaf.info.member.ClassMember;
 import software.coley.recaf.info.member.MethodMember;
 import software.coley.recaf.info.properties.builtin.RemapOriginTaskProperty;
-import software.coley.recaf.path.ClassMemberPathNode;
 import software.coley.recaf.path.ClassPathNode;
 import software.coley.recaf.path.IncompletePathException;
 import software.coley.recaf.path.PathNode;
@@ -126,13 +123,6 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 	private boolean sourceTemporarilyReadOnly;
 	private CompletableFuture<DecompileResult> pendingDecompile;
 	private long decompileRequest;
-	private VBox sourceHeader;
-	private Node decompileBanner;
-	private ToggleButton flowPreviewButton;
-	private Button inspectButton;
-	private Label flowPreviewStatus;
-	private ClassMember inspectionEntryMember;
-	private DecompileResult currentResult;
 	private DecompileFailurePane failurePane;
 
 	protected AbstractDecompilePane(@Nonnull DecompilerPaneConfig decompileConfig,
@@ -371,7 +361,7 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 	 * @return {@code true} when we were able to handle it with an AST visitors.
 	 */
 	private boolean handleRemapUpdate(@Nonnull ClassInfo classInfo) {
-		if (decompileInProgress.getValue() || decompileOutputErrored.getValue() || isSimplifiedFlow() || isInspectingBytecode())
+		if (decompileInProgress.getValue() || decompileOutputErrored.getValue() || isInspectingBytecode())
 			return false;
 
 		// Attempt to handle change with an AST mapping visitor if the change is originating
@@ -431,83 +421,6 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 		return false;
 	}
 
-	/** Installs the JVM source and bytecode view controls. */
-	protected void installSourceViewControls() {
-		flowPreviewButton = new ToggleButton();
-		flowPreviewButton.setId("decompile-simplify-flow");
-		flowPreviewButton.getStyleClass().add(Styles.SMALL);
-		flowPreviewButton.textProperty().bind(Lang.getBinding("java.flow-preview.toggle"));
-		flowPreviewButton.setTooltip(new Tooltip());
-		flowPreviewButton.setOnAction(event -> {
-			ClassMember member = currentMember();
-			updateSourceEditability(true);
-			decompile(member);
-		});
-
-		inspectButton = new Button();
-		inspectButton.setId("decompile-inspect-bytecode");
-		inspectButton.getStyleClass().add(Styles.SMALL);
-		inspectButton.setOnAction(event -> {
-			if (isInspectingBytecode()) {
-				ClassMember member = failurePane.selectedMethod();
-				hideBytecode();
-				if (member != null && member != inspectionEntryMember)
-					contextActionSupport.select(member);
-				editor.getCodeArea().requestFocus();
-			} else if (currentResult != null) {
-				Workspace workspace = path.getValueOfType(Workspace.class);
-				inspectionEntryMember = currentMember();
-				openFailurePane(path.getValue().asJvmClass(), workspace, decompiler.getValue(), currentResult,
-						inspectionEntryMember instanceof MethodMember method ? method : null);
-			}
-			updateSourceViewControls();
-		});
-
-		flowPreviewStatus = new Label();
-		flowPreviewStatus.getStyleClass().add(Styles.TEXT_SUBTLE);
-		HBox controls = new HBox(8, flowPreviewButton, inspectButton, flowPreviewStatus);
-		controls.setAlignment(Pos.CENTER_LEFT);
-		controls.setPadding(new Insets(5, 8, 5, 8));
-		sourceHeader = new VBox(controls);
-		setTop(sourceHeader);
-
-		editor.getCodeArea().getUndoManager().atMarkedPositionProperty().addListener((ob, old, clean) -> updateSourceViewControls());
-		updateSourceViewControls();
-	}
-
-	protected boolean isSimplifiedFlow() {
-		return flowPreviewButton != null && flowPreviewButton.isSelected();
-	}
-
-	private ClassMember currentMember() {
-		if (isInspectingBytecode())
-			return failurePane.selectedMethod();
-		PathNode<?> member = contextActionSupport.getEnclosingDeclarationPath(editor.getCodeArea().getCaretPosition(), false);
-		return member instanceof ClassMemberPathNode memberPath ? memberPath.getValue() : null;
-	}
-
-	private void updateSourceViewControls() {
-		if (flowPreviewButton == null)
-			return;
-		boolean busy = decompileInProgress.getValue();
-		boolean dirty = !editor.getCodeArea().getUndoManager().isAtMarkedPosition();
-		flowPreviewButton.setDisable(path == null || (dirty && !isSimplifiedFlow()));
-		flowPreviewButton.getTooltip().textProperty().bind(Lang.getBinding(
-				dirty && !isSimplifiedFlow() ? "java.flow-preview.unsaved" : "java.flow-preview.tooltip"));
-		inspectButton.setDisable(busy || currentResult == null || currentResult.getType() == DecompileResult.ResultType.FAILURE);
-		inspectButton.textProperty().bind(Lang.getBinding(isInspectingBytecode() ?
-				"java.decompile-inspection.source" : "java.decompile-inspection.inspect"));
-
-		flowPreviewStatus.textProperty().unbind();
-		if (!isSimplifiedFlow() || busy || currentResult == null || currentResult.getType() != DecompileResult.ResultType.SUCCESS) {
-			flowPreviewStatus.setText("");
-		} else {
-			int count = currentResult.getSimplifiedMethodCount();
-			flowPreviewStatus.textProperty().bind(count == 0 ? Lang.getBinding("java.flow-preview.no-changes")
-					: Lang.format("java.flow-preview.changed", count));
-		}
-	}
-
 	private void updateSourceEditability(boolean readOnly) {
 		if (readOnly == sourceTemporarilyReadOnly)
 			return;
@@ -518,27 +431,11 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 		sourceTemporarilyReadOnly = readOnly;
 	}
 
-	private void setDecompileBanner(Node banner) {
-		if (sourceHeader == null) {
-			setTop(banner);
-		} else {
-			if (decompileBanner != null)
-				sourceHeader.getChildren().remove(decompileBanner);
-			if (banner != null)
-				sourceHeader.getChildren().add(banner);
-		}
-		decompileBanner = banner;
-	}
-
 	/**
 	 * Decompiles the class contained by the current {@link #path} and updates the {@link #editor}'s text
 	 * with the decompilation results.
 	 */
 	public void decompile() {
-		decompile(null);
-	}
-
-	private void decompile(ClassMember restoreMember) {
 		if (path == null || isDisabled())
 			return;
 		long request = ++decompileRequest;
@@ -558,13 +455,9 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 
 		// Schedule decompilation task, update the editor's text asynchronously on the JavaFX UI thread when complete.
 		clearFailureView();
-		currentResult = null;
 		decompileInProgress.setValue(true);
-		updateSourceViewControls();
 		editor.setMouseTransparent(true);
-		boolean simplified = isSimplifiedFlow();
-		pendingDecompile = simplified ? decompilerManager.decompileSimplified(selectedDecompiler, workspace, classInfo)
-				: decompilerManager.decompile(selectedDecompiler, workspace, classInfo);
+		pendingDecompile = decompilerManager.decompile(selectedDecompiler, workspace, classInfo);
 		pendingDecompile.orTimeout(timeout, TimeUnit.SECONDS)
 				.whenCompleteAsync((result, throwable) -> {
 					if (request != decompileRequest)
@@ -587,9 +480,8 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 					boolean failed = result.getType() == DecompileResult.ResultType.FAILURE;
 					boolean partial = !failed && !result.getDiagnostics().isEmpty();
 					boolean hasIssues = failed || partial;
-					updateSourceEditability(hasIssues || simplified);
+					updateSourceEditability(hasIssues);
 					decompileOutputErrored.setValue(hasIssues);
-					currentResult = result;
 
 					String text = result.getText();
 					if (text == null)
@@ -597,7 +489,7 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 					if (!Objects.equals(text, editor.getText())) {
 						editor.setTextAndCaret(text, caretParagraph, caretColumn);
 						if (!failed)
-							contextActionSupport.scheduleAstParse(restoreMember);
+							contextActionSupport.scheduleAstParse(null);
 						area.getUndoManager().forgetHistory();
 						area.getUndoManager().mark();
 					}
@@ -608,9 +500,8 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 					else if (result.getType() == DecompileResult.ResultType.SUCCESS && backendName != null && !CfrDecompiler.NAME.equals(backendName)) {
 						Label status = new BoundLabel(Lang.format("java.decompile-inspection.recovered", backendName));
 						status.setPadding(new Insets(6, 8, 6, 8));
-						setDecompileBanner(status);
+						setTop(status);
 					}
-					updateSourceViewControls();
 				}, FxThreadUtil.executor());
 	}
 
@@ -619,7 +510,7 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 	}
 
 	private void clearFailureView() {
-		setDecompileBanner(null);
+		setTop(null);
 		if (failurePane != null) {
 			failurePane.cancelInspection();
 			editor.getPrimaryStack().getChildren().remove(failurePane);
@@ -643,23 +534,8 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 		banner.setAlignment(Pos.CENTER_LEFT);
 		banner.setPadding(new Insets(6, 8, 6, 8));
 
-		if (partial && sourceHeader == null) {
-			Button toggle = new Button();
-			toggle.getStyleClass().add(Styles.SMALL);
-			toggle.textProperty().bind(Lang.getBinding(prefix + "inspect"));
-			toggle.setOnAction(e -> {
-				boolean show = !isInspectingBytecode();
-				if (show) {
-					openFailurePane(info, workspace, selectedDecompiler, result, null);
-				} else {
-					hideBytecode();
-				}
-				toggle.textProperty().bind(Lang.getBinding(prefix + (show ? "source" : "inspect")));
-			});
-			banner.getChildren().add(toggle);
-		} else if (!partial) {
-			openFailurePane(info, workspace, selectedDecompiler, result, null);
-		}
+		if (!partial)
+			openFailurePane(info, workspace, selectedDecompiler, result);
 
 		MenuButton retry = new MenuButton();
 		retry.getStyleClass().add(Styles.SMALL);
@@ -687,29 +563,17 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 			});
 			banner.getChildren().add(repair);
 		}
-		setDecompileBanner(banner);
-	}
-
-	private void hideBytecode() {
-		failurePane.setVisible(false);
-		editor.getCodeArea().setFocusTraversable(true);
-		astTools.setVisible(true);
+		setTop(banner);
 	}
 
 	private void openFailurePane(JvmClassInfo info, Workspace workspace, JvmDecompiler selectedDecompiler,
-	                             DecompileResult result, MethodMember method) {
-		if (failurePane == null) {
-			String backendName = result.getDecompilerName();
-			JvmDecompiler backend = backendName == null ? null : decompilerManager.getJvmDecompiler(backendName);
-			failurePane = new DecompileFailurePane(info, workspace, Objects.requireNonNullElse(backend, selectedDecompiler), result, method);
-			failurePane.managedProperty().bind(failurePane.visibleProperty());
-			// Leave the editor's tool controls accessible along the bottom.
-			failurePane.setPadding(new Insets(0, 0, 36, 0));
-			editor.getPrimaryStack().getChildren().add(1, failurePane);
-		} else if (method != null) {
-			failurePane.select(method);
-		}
-		failurePane.setVisible(true);
+	                             DecompileResult result) {
+		String backendName = result.getDecompilerName();
+		JvmDecompiler backend = backendName == null ? null : decompilerManager.getJvmDecompiler(backendName);
+		failurePane = new DecompileFailurePane(info, workspace, Objects.requireNonNullElse(backend, selectedDecompiler), result);
+		// Leave the editor's tool controls accessible along the bottom.
+		failurePane.setPadding(new Insets(0, 0, 36, 0));
+		editor.getPrimaryStack().getChildren().add(1, failurePane);
 		if (editor.getCodeArea().isFocused())
 			failurePane.requestFocus();
 		editor.getCodeArea().setFocusTraversable(false);

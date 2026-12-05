@@ -2,7 +2,9 @@ package software.coley.recaf;
 
 import javafx.application.Application;
 import javafx.beans.binding.Bindings;
+import javafx.css.PseudoClass;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.ContentDisplay;
 import javafx.scene.input.KeyEvent;
@@ -69,19 +71,30 @@ public class RecafApplication extends Application {
 				windowManager::showSearchNowhere);
 		search.getStyleClass().add("workspace-search");
 		search.withTooltip("dialog.quicknav.shortcut");
+		search.accessibleTextProperty().bind(search.textProperty());
 		search.contentDisplayProperty().bind(Bindings.when(wrapper.widthProperty().lessThan(790))
 				.then(ContentDisplay.GRAPHIC_ONLY).otherwise(ContentDisplay.LEFT));
 		HBox toolbar = new HBox(menu, search);
 		toolbar.setAlignment(Pos.CENTER_LEFT);
 		toolbar.getStyleClass().add("workspace-toolbar");
+		PseudoClass compact = PseudoClass.getPseudoClass("compact");
+		var compactToolbar = wrapper.widthProperty().greaterThan(0).and(wrapper.widthProperty().lessThan(680));
+		compactToolbar.addListener((ob, old, narrow) -> toolbar.pseudoClassStateChanged(compact, narrow));
+		menu.getMenus().forEach(item -> {
+			Node icon = item.getGraphic();
+			item.graphicProperty().bind(Bindings.when(compactToolbar).then((Node) null).otherwise(icon));
+		});
 		HBox.setHgrow(menu, Priority.ALWAYS);
 		wrapper.setTop(toolbar);
 		ActionButton project = new ActionButton(CarbonIcons.TREE_VIEW, dockingManager::toggleWorkspacePanel)
-				.withTooltip("workspace.title");
+				.withTooltip("workspace.toggle-panel");
+		project.accessibleTextProperty().bind(Lang.getBinding("workspace.toggle-panel"));
 		ActionButton inspect = new ActionButton(CarbonIcons.CODE, actions::openBytecodeInvestigation)
 				.withTooltip("investigate.title");
+		inspect.accessibleTextProperty().bind(Lang.getBinding("investigate.title"));
 		ActionButton settings = new ActionButton(CarbonIcons.SETTINGS, actions::openConfig)
 				.withTooltip("menu.config");
+		settings.accessibleTextProperty().bind(Lang.getBinding("menu.config"));
 		Region space = new Region();
 		VBox.setVgrow(space, Priority.ALWAYS);
 		VBox tools = new VBox(project, inspect, space, settings);

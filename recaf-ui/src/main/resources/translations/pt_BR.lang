@@ -26,6 +26,9 @@ menu.file.addtoworkspace=Adicionar ao espaço de trabalho
 menu.file.decompileall=Descompilar todas as classes
 menu.file.decompileall.path=Caminho de saída:
 menu.file.openworkspace=Abrir espaço de trabalho
+menu.file.openfile=Abrir arquivo…
+menu.file.openfolder=Abrir pasta…
+menu.file.openwithlibraries=Abrir com bibliotecas…
 menu.file.promoteprimary=Tornar recurso principal
 menu.file.openurl=Abrir a partir de URL
 menu.file.exportapp=Exportar aplicação
@@ -80,6 +83,7 @@ menu.export.files=Exportar arquivos
 menu.export.package=Exportar pacote
 menu.export.directory=Exportar diretório
 menu.help=Ajuda
+menu.help.jvm-reference=Referência da JVM
 menu.help.discord=Discord
 menu.help.docs=Documentação online do usuário
 menu.help.docsdev=Documentação online do desenvolvedor
@@ -445,6 +449,12 @@ dialog.error.attach.content=O erro foi:
 ##### Panels
 ## Welcome
 welcome.title=Bem-vindo
+welcome.open.description=Abra um JAR, APK, arquivo de classe ou pasta para explorar seu conteúdo.
+welcome.open.drop=Você também pode arrastar arquivos ou pastas para cá.
+welcome.open.loading=Abrindo espaço de trabalho…
+welcome.learn.tutorial=Experimentar o tutorial
+welcome.learn.guide=Guia do usuário
+welcome.recent=Espaços de trabalho recentes
 welcome.links=Links
 welcome.links.home=Recaf: Início
 welcome.links.docs-user=Documentação do usuário
@@ -462,7 +472,10 @@ welcome.norecent=Nenhum espaço de trabalho recente
 
 ## Workspace
 workspace.title=Espaço de trabalho
-workspace.filter-prompt=Filtro: Nome de classe/arquivo...
+workspace.filter-prompt=Filtrar por nome
+workspace.filter-clear=Limpar filtro do espaço de trabalho
+workspace.filter-empty=Nenhuma classe ou arquivo correspondente
+workspace.toggle-panel=Alternar painel do espaço de trabalho
 workspace.info=Informações
 workspace.info-progress=Analisando conteúdo do espaço de trabalho...
 

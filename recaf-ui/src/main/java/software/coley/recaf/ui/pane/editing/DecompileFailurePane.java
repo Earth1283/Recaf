@@ -45,7 +45,7 @@ final class DecompileFailurePane extends BorderPane {
 	private MethodBytecodeReport report;
 
 	DecompileFailurePane(JvmClassInfo info, Workspace workspace, JvmDecompiler decompiler,
-	                     DecompileResult result, MethodMember initialMethod) {
+	                     DecompileResult result) {
 		getStyleClass().add("background");
 		decompilerDiagnostics = diagnostics(info, decompiler, result);
 		String[] names = {"instructions", "control-flow", "exception-regions", "diagnostics"};
@@ -87,17 +87,10 @@ final class DecompileFailurePane extends BorderPane {
 		setCenter(tabs);
 
 		methods.valueProperty().addListener((ob, old, cur) -> inspect(cur));
-		if (initialMethod != null)
-			select(initialMethod);
-		if (methods.getValue() == null)
-			methods.getSelectionModel().selectFirst();
 		if (targets.isEmpty())
 			inspect(null);
-	}
-
-	MethodMember selectedMethod() {
-		MethodTarget target = methods.getValue();
-		return target == null ? null : target.method();
+		else
+			methods.getSelectionModel().selectFirst();
 	}
 
 	void select(MethodMember method) {

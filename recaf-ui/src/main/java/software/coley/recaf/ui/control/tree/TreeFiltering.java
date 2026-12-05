@@ -29,13 +29,17 @@ public class TreeFiltering {
 		NodeEvents.addKeyPressHandler(filter, e -> {
 			if (e.getCode() == KeyCode.ESCAPE) {
 				filter.clear();
-			} else if (e.getCode().isArrowKey()) {
+			} else if ((e.getCode() == KeyCode.UP || e.getCode() == KeyCode.DOWN)
+					&& !e.isShiftDown() && !e.isShortcutDown() && !e.isAltDown()
+					&& tree.getExpandedItemCount() > 0) {
 				tree.requestFocus();
 
 				// Select first expanded leaf when arrow keys used.
 				// This should jump the navigation close to where the use intends
 				// to be instead of restarting selection/focus at the top of the tree.
-				TreeItem<?> item = tree.getRoot();
+				TreeItem<?> item = tree.getTreeItem(0);
+				if (item == null)
+					return;
 				while (item.isExpanded() && item.getChildren().size() > 0) {
 					boolean matched = false;
 					for (TreeItem<?> child : item.getChildren()) {
@@ -49,6 +53,7 @@ public class TreeFiltering {
 						break;
 				}
 				tree.getSelectionModel().select((TreeItem) item);
+				e.consume();
 			}
 		});
 		NodeEvents.addKeyPressHandler(tree, e -> {

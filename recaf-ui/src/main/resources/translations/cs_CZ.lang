@@ -9,6 +9,9 @@ menu.config=Nastavení
 menu.file=Soubor
 menu.file.addtoworkspace=Přidat do pracovního prostoru
 menu.file.openworkspace=Otevřít pracovní prostor
+menu.file.openfile=Otevřít soubor…
+menu.file.openfolder=Otevřít složku…
+menu.file.openwithlibraries=Otevřít s knihovnami…
 menu.file.exportapp=Exportovat aplikaci
 menu.file.exportworkspace=Exportovat konfiguraci pracovního prostoru
 menu.file.modifications=Zobrazit úpravy
@@ -28,6 +31,8 @@ menu.edit.remove=Odstranit
 menu.edit.copy=Kopírovat
 menu.edit.delete=Vymazat
 menu.help=Nápověda
+menu.help.jvm-reference=Referenční příručka JVM
+menu.help.shortcuts=Klávesové zkratky
 menu.help.discord=Discord
 menu.help.docs=Online dokumentace
 menu.help.github=GitHub
@@ -204,9 +209,20 @@ wizard.currentworkspace=Aktuální pracovní prostor
 ##### Panels
 ## Welcome
 welcome.title=Vítejte
+welcome.open.description=Otevřete JAR, APK, soubor třídy nebo složku a prohlédněte si obsah.
+welcome.open.drop=Sem můžete také přetáhnout soubory nebo složky.
+welcome.open.loading=Otevírání pracovního prostoru…
+welcome.learn.tutorial=Vyzkoušet výukový kurz
+welcome.learn.guide=Uživatelská příručka
+welcome.recent=Nedávné pracovní prostory
+welcome.norecent=Žádné nedávné pracovní prostory
 
 ## Workspace
 workspace.title=Pracovní prostor
+workspace.filter-prompt=Filtrovat podle názvu
+workspace.filter-clear=Vymazat filtr pracovního prostoru
+workspace.filter-empty=Žádné odpovídající třídy ani soubory
+workspace.toggle-panel=Přepnout panel pracovního prostoru
 
 ## Changes view
 modifications.none=Žádná historie úprav položky

@@ -13,6 +13,9 @@ menu.file=Fil
 menu.file.attach=Anslut till fjärr
 menu.file.addtoworkspace=Lägg till i arbetsmiljö
 menu.file.openworkspace=Öppna arbetsmiljö
+menu.file.openfile=Öppna fil…
+menu.file.openfolder=Öppna mapp…
+menu.file.openwithlibraries=Öppna med bibliotek…
 menu.file.exportapp=Exportera applikation
 menu.file.exportworkspace=Exportera arbetsmiljö konfiguration
 menu.file.modifications=Visa ändringar
@@ -39,6 +42,8 @@ menu.edit.remove=Ta bort
 menu.edit.copy=Kopiera
 menu.edit.delete=Radera
 menu.help=Hjälp
+menu.help.jvm-reference=JVM-referens
+menu.help.shortcuts=Kortkommandon
 menu.help.discord=Discord
 menu.help.docs=Online-Dokumentation för användare
 menu.help.docsdev=Online-Dokumentation för utvecklare
@@ -240,10 +245,20 @@ wizard.currentworkspace=Aktuell arbetsmiljö
 ##### Panels
 ## Welcome
 welcome.title=Välkommen
+welcome.open.description=Öppna en JAR, en APK, en klassfil eller en mapp för att visa innehållet.
+welcome.open.drop=Du kan också släppa filer eller mappar här.
+welcome.open.loading=Öppnar arbetsmiljön…
+welcome.learn.tutorial=Prova introduktionen
+welcome.learn.guide=Användarhandbok
+welcome.recent=Senaste arbetsmiljöer
+welcome.norecent=Inga nyligen öppnade arbetsmiljöer
 
 ## Workspace
 workspace.title=Arbetsmiljö
-workspace.filter-prompt=Filter: Klass-/filnamn...
+workspace.filter-prompt=Filtrera efter namn
+workspace.filter-clear=Rensa arbetsmiljöns filter
+workspace.filter-empty=Inga matchande klasser eller filer
+workspace.toggle-panel=Visa eller dölj arbetsmiljön
 workspace.info=Information
 
 ## Attach

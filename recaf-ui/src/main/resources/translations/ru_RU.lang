@@ -21,6 +21,9 @@ menu.file.addtoworkspace=Добавить в рабочее пространст
 menu.file.decompileall=Декомпилировать все классы
 menu.file.decompileall.path=Путь вывода:
 menu.file.openworkspace=Открыть рабочее пространство
+menu.file.openfile=Открыть файл…
+menu.file.openfolder=Открыть папку…
+menu.file.openwithlibraries=Открыть с библиотеками…
 menu.file.openurl=Открыть по URL
 menu.file.exportapp=Экспорт приложения
 menu.file.exportworkspace=Экспорт конфигурации рабочего пространства
@@ -61,6 +64,7 @@ menu.export.files=Экспорт файлов
 menu.export.package=Экспорт пакета
 menu.export.directory=Экспорт директории
 menu.help=Справка
+menu.help.jvm-reference=Справочник JVM
 menu.help.discord=Discord
 menu.help.docs=Онлайн документация пользователя
 menu.help.docsdev=Онлайн документация разработчика
@@ -333,6 +337,12 @@ dialog.error.attach.content=Ошибка:
 ##### Panels
 ## Welcome
 welcome.title=Добро пожаловать
+welcome.open.description=Откройте JAR, APK, файл класса или папку, чтобы просмотреть содержимое.
+welcome.open.drop=Сюда также можно перетащить файлы или папки.
+welcome.open.loading=Открытие рабочего пространства…
+welcome.learn.tutorial=Пройти обучение
+welcome.learn.guide=Руководство пользователя
+welcome.recent=Недавние рабочие пространства
 welcome.links=Ссылки
 welcome.links.home=Recaf: Главная
 welcome.links.docs-user=Документация пользователя
@@ -350,7 +360,10 @@ welcome.norecent=Нет недавних рабочих пространств
 
 ## Workspace
 workspace.title=Рабочее пространство
-workspace.filter-prompt=Фильтр: Имя класса/файла...
+workspace.filter-prompt=Фильтр по имени
+workspace.filter-clear=Очистить фильтр рабочего пространства
+workspace.filter-empty=Подходящих классов и файлов нет
+workspace.toggle-panel=Показать или скрыть рабочее пространство
 workspace.info=Информация
 workspace.info-progress=Анализ содержимого рабочего пространства...
 
@@ -385,11 +398,6 @@ java.parse-state.new-progress-details=Были внесены изменения
 java.parse-state.none=Нет содержимого для парсинга
 java.decompile-failure=Не удалось декомпилировать класс. Некоторые варианты:\n- Переключить декомпиляторы\n- Открыть класс в ассемблере или другом виде\n- Попробовать деобфусцировать класс и повторить попытку
 java.decompile-failure.brief=Не удалось декомпилировать класс
-java.flow-preview.toggle=Упростить поток управления
-java.flow-preview.tooltip=Предпросмотр упрощённого потока управления в Java-коде только для чтения.
-java.flow-preview.unsaved=Сохраните или отмените правки исходного кода, чтобы включить предпросмотр.
-java.flow-preview.no-changes=Изменений потока нет
-java.flow-preview.changed=Упрощено методов: %s
 java.savewitherrors=Похоже, это первый раз, когда ваши изменения привели к ошибкам.\nОбычно это результат того, что декомпилированный код не является семантически корректным Java.\nВы должны исправить эти ошибки перед сохранением изменений.\n\nНекоторые предложения:\n - Измените декомпиляторы в 'настройках' или внизу справа (i)\n - Наведите курсор на красные блоки ошибок или нажмите на блок ошибок вверху, чтобы увидеть ошибки\n - Используйте ассемблер вместо перекомпиляции для внесения изменений
 java.savewitherrors.title=Относительно ошибок перекомпиляции
 java.decompiler=Декомпилятор

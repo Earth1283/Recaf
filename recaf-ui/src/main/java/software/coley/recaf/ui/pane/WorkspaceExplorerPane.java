@@ -4,9 +4,9 @@ import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import jakarta.enterprise.context.Dependent;
 import jakarta.inject.Inject;
+import javafx.beans.binding.Bindings;
 import javafx.geometry.Pos;
 import javafx.scene.control.Label;
-import javafx.scene.control.TreeItem;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.StackPane;
 import org.kordamp.ikonli.carbonicons.CarbonIcons;
@@ -68,8 +68,9 @@ public class WorkspaceExplorerPane extends BorderPane implements Navigable {
 
 		// Layout
 		StackPane stack = new StackPane(workspaceTree);
+		getStyleClass().add("workspace-explorer");
 		setCenter(stack);
-		setBottom(workspaceTreeFilterPane);
+		setTop(workspaceTreeFilterPane);
 
 		// Populate tree
 		workspace = workspaceManager.getCurrent();
@@ -78,19 +79,18 @@ public class WorkspaceExplorerPane extends BorderPane implements Navigable {
 
 		// Add label to indicate when filter pane input results in the tree being empty.
 		// This should help out users if they forget they have something in the search bar and the tree looks empty.
-		Label noResultsLabel = new BoundLabel(Lang.getBinding("menu.search.noresults"));
+		Label noResultsLabel = new BoundLabel(Lang.getBinding("workspace.filter-empty"));
 		noResultsLabel.setGraphic(new FontIconView(CarbonIcons.SEARCH));
 		noResultsLabel.setMouseTransparent(true);
-		noResultsLabel.setVisible(false);
-		noResultsLabel.setOpacity(0.5);
-		workspaceTreeFilterPane.currentPredicateProperty().addListener((ob, old, cur) -> {
-			TreeItem<PathNode<?>> root = workspaceTree.getRoot();
-			if (root != null) {
-				noResultsLabel.setVisible(root.getChildren().isEmpty());
-			} else {
-				noResultsLabel.setVisible(false);
-			}
-		});
+		noResultsLabel.setWrapText(true);
+		noResultsLabel.getStyleClass().add("workspace-filter-empty");
+		var treeEmpty = workspaceTree.rootProperty()
+				.flatMap(root -> Bindings.isEmpty(root.getChildren()))
+				.orElse(false);
+		var filterActive = workspaceTreeFilterPane.currentPredicateProperty().isNotNull();
+		noResultsLabel.visibleProperty().bind(Bindings.createBooleanBinding(
+				() -> filterActive.get() && treeEmpty.getValue(), filterActive, treeEmpty));
+		noResultsLabel.managedProperty().bind(noResultsLabel.visibleProperty());
 		StackPane.setAlignment(noResultsLabel, Pos.CENTER);
 		stack.getChildren().add(noResultsLabel);
 	}

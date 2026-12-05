@@ -10,6 +10,9 @@ menu.file=Datei
 menu.file.attach=An Remote anschließen
 menu.file.addtoworkspace=Zur Arbeitsumgebung hinzufügen
 menu.file.openworkspace=Arbeitsumgebung öffnen
+menu.file.openfile=Datei öffnen…
+menu.file.openfolder=Ordner öffnen…
+menu.file.openwithlibraries=Mit Bibliotheken öffnen…
 menu.file.exportapp=Applikation Exportieren
 menu.file.exportworkspace=Arbeitsumgebung exportieren
 menu.file.modifications=Änderungen anzeigen
@@ -29,6 +32,8 @@ menu.edit.remove=Entfernen
 menu.edit.copy=Kopieren
 menu.edit.delete=Löschen
 menu.help=Hilfe
+menu.help.jvm-reference=JVM-Referenz
+menu.help.shortcuts=Tastenkürzel
 menu.help.discord=Discord
 menu.help.docs=Online-Dokumentation
 menu.help.github=Github
@@ -207,9 +212,20 @@ wizard.currentworkspace=Aktuelle Arbeitsumgebung
 ##### Panels
 ## Welcome
 welcome.title=Willkommen
+welcome.open.description=Öffne eine JAR-, APK- oder Klassendatei oder einen Ordner, um den Inhalt zu durchsuchen.
+welcome.open.drop=Dateien und Ordner lassen sich auch hierher ziehen.
+welcome.open.loading=Arbeitsumgebung wird geöffnet…
+welcome.learn.tutorial=Tutorial ausprobieren
+welcome.learn.guide=Benutzerhandbuch
+welcome.recent=Zuletzt geöffnete Arbeitsumgebungen
+welcome.norecent=Keine zuletzt geöffneten Arbeitsumgebungen
 
 ## Workspace
 workspace.title=Arbeitsumgebung
+workspace.filter-prompt=Nach Namen filtern
+workspace.filter-clear=Filter zurücksetzen
+workspace.filter-empty=Keine passenden Klassen oder Dateien
+workspace.toggle-panel=Arbeitsumgebung ein- oder ausblenden
 
 ## Changes view
 modifications.none=Kein Änderungsverlauf für Objekt

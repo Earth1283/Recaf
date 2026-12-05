@@ -90,8 +90,8 @@ public class PathLoadingManager {
 
 				// Wrap into workspace and assign it
 				Workspace workspace = new BasicWorkspace(primaryResource, supportingResources);
-				future.complete(workspace);
 				workspaceManager.setCurrent(workspace);
+				future.complete(workspace);
 			} catch (Throwable t) {
 				future.completeExceptionally(t);
 				errorHandling.accept(t);
