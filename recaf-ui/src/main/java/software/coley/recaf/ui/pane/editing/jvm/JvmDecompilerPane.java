@@ -123,9 +123,12 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 		new JvmDecompilerPaneConfigurator(toolsContainer, decompileConfig, decompiler, javacTarget, javacDownsampleTarget, javacDebug, decompilerManager);
 		new JvmClassInfoProvider(toolsContainer, this);
 		installToolsContainer(toolsContainer);
+		installSourceViewControls();
 
 		// Setup JVM-specific keybindings.
 		setOnKeyPressed(e -> {
+			if (isSimplifiedFlow() || isInspectingBytecode())
+				return;
 			if (keys.getSave().match(e)) {
 				save();
 			} else if (keys.getUndo().match(e)) {
@@ -147,7 +150,8 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 	 * with the newly compiled {@link JvmClassInfo}.
 	 */
 	private void save() {
-		if (path == null || decompileInProgress.getValue() || decompileOutputErrored.getValue())
+		if (path == null || decompileInProgress.getValue() || decompileOutputErrored.getValue() ||
+				!editor.getCodeArea().isEditable())
 			return;
 
 		// Pull data from path.
@@ -173,6 +177,8 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 
 		// Invoke compiler with data.
 		String infoName = info.getName();
+		String source = editor.getText();
+		var editPosition = editor.getCodeArea().getUndoManager().getCurrentPosition();
 		CompletableFuture.supplyAsync(() -> {
 			boolean debug = javacDebug.getValue();
 			JavacArgumentsBuilder builder = new JavacArgumentsBuilder()
@@ -181,7 +187,7 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 					.withDebugVariables(debug)
 					.withDebugSourceName(debug)
 					.withDebugLineNumbers(debug)
-					.withClassSource(editor.getText())
+					.withClassSource(source)
 					.withClassName(infoName);
 			return javac.compile(builder.build(), workspace, null);
 		}, compilePool).completeOnTimeout(null, 2, TimeUnit.SECONDS).whenCompleteAsync((result, throwable) -> {
@@ -277,7 +283,7 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 						// If the class is opened later, we can use the code we compiled with.
 						JvmDecompiler currentDecompiler = decompiler.getValue();
 						int configHash = currentDecompiler.getConfig().getHash();
-						CachedDecompileProperty.set(newInfo, currentDecompiler, new DecompileResult(editor.getText(), configHash));
+						CachedDecompileProperty.set(newInfo, currentDecompiler, new DecompileResult(source, configHash));
 
 						updatedClasses.add(newInfo);
 					});
@@ -286,6 +292,10 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 						if (t != null) {
 							logger.error("Failed to commit changes to workspace", t);
 						} else {
+							FxThreadUtil.run(() -> {
+								if (editor.getCodeArea().getUndoManager().getCurrentPosition().equals(editPosition))
+									editor.getCodeArea().getUndoManager().mark();
+							});
 							ClassPathNode contextPath = contextActionSupport.getPath();
 							if (contextPath.getValue() != path.getValue())
 								super.onUpdatePath(path);

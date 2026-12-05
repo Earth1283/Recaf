@@ -25,6 +25,8 @@ import software.coley.recaf.services.decompile.filter.JvmBytecodeFilter;
 import software.coley.recaf.services.decompile.filter.OutputTextFilter;
 import software.coley.recaf.services.decompile.procyon.ProcyonDecompiler;
 import software.coley.recaf.services.decompile.vineflower.VineflowerDecompiler;
+import software.coley.recaf.services.inheritance.InheritanceGraph;
+import software.coley.recaf.services.inheritance.InheritanceGraphService;
 import software.coley.recaf.util.threading.ThreadPoolFactory;
 import software.coley.recaf.util.visitors.BogusNameRemovingVisitor;
 import software.coley.recaf.util.visitors.ClassHollowingVisitor;
@@ -52,6 +54,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 
 /**
  * Manager of multiple {@link Decompiler} instances.
@@ -78,6 +81,7 @@ public class DecompilerManager implements Service {
 	private final ObservableObject<JvmDecompiler> targetJvmDecompiler;
 	private final ObservableObject<AndroidDecompiler> targetAndroidDecompiler;
 	private final DecompilerBytecodeRepairFilter repairFilter;
+	private final DecompilerFlowSimplifier flowSimplifier;
 	private final AstAnalysisModeOutputFilter astAnalysisFilter;
 	private final ConstantDefinitionRemovingOutputFilter constantDefinitionFilter;
 
@@ -87,10 +91,27 @@ public class DecompilerManager implements Service {
 	 * @param implementations
 	 * 		CDI provider of decompiler implementations.
 	 */
-	@Inject
 	public DecompilerManager(@Nonnull DecompilerManagerConfig config,
 	                         @Nonnull Instance<Decompiler> implementations) {
+		this(config, implementations, workspace -> new InheritanceGraph(workspace, false));
+	}
+
+	/**
+	 * @param config Config to pull values from.
+	 * @param implementations CDI provider of decompiler implementations.
+	 * @param inheritanceGraphService Provider of the workspace hierarchy.
+	 */
+	@Inject
+	public DecompilerManager(@Nonnull DecompilerManagerConfig config,
+	                         @Nonnull Instance<Decompiler> implementations,
+	                         @Nonnull InheritanceGraphService inheritanceGraphService) {
+		this(config, implementations, workspace -> inheritanceGraphService.getOrCreateInheritanceGraph(workspace));
+	}
+
+	private DecompilerManager(DecompilerManagerConfig config, Instance<Decompiler> implementations,
+	                          Function<Workspace, InheritanceGraph> graphProvider) {
 		this.config = config;
+		this.flowSimplifier = new DecompilerFlowSimplifier(graphProvider);
 		this.repairFilter = new DecompilerBytecodeRepairFilter(this::getServiceConfig);
 		this.astAnalysisFilter = new AstAnalysisModeOutputFilter(this::getServiceConfig);
 		this.constantDefinitionFilter = new ConstantDefinitionRemovingOutputFilter(this::getServiceConfig);
@@ -162,8 +183,41 @@ public class DecompilerManager implements Service {
 	 */
 	@Nonnull
 	public CompletableFuture<DecompileResult> decompile(@Nonnull JvmDecompiler decompiler, @Nonnull Workspace workspace, @Nonnull JvmClassInfo classInfo) {
-		return CompletableFuture.supplyAsync(() ->
-				decompileJvm(decompiler, workspace, classInfo, config.getCacheDecompilations().getValue()), decompileThreadPool);
+		return submitInteractive(decompiler, workspace, classInfo, false);
+	}
+
+	/**
+	 * Decompiles a temporary copy with proven control flow simplified. Cancelling or timing out the future
+	 * interrupts the worker when it is still running.
+	 *
+	 * @param decompiler Java decompiler to use.
+	 * @param workspace Workspace for resolving referenced classes.
+	 * @param classInfo Class to inspect.
+	 * @return Asynchronous decompilation result.
+	 */
+	@Nonnull
+	public CompletableFuture<DecompileResult> decompileSimplified(@Nonnull JvmDecompiler decompiler,
+	                                                              @Nonnull Workspace workspace,
+	                                                              @Nonnull JvmClassInfo classInfo) {
+		return submitInteractive(decompiler, workspace, classInfo, true);
+	}
+
+	private CompletableFuture<DecompileResult> submitInteractive(JvmDecompiler decompiler, Workspace workspace,
+	                                                             JvmClassInfo classInfo, boolean simplifyFlow) {
+		CompletableFuture<DecompileResult> result = new CompletableFuture<>();
+		FutureTask<Void> worker = new FutureTask<>(() -> {
+			try {
+				result.complete(decompileJvm(decompiler, workspace, classInfo, config.getCacheDecompilations().getValue(), simplifyFlow));
+			} catch (Throwable t) {
+				result.completeExceptionally(t);
+			}
+		}, null);
+		result.whenComplete((ignored, error) -> {
+			if (result.isCancelled() || error instanceof TimeoutException)
+				worker.cancel(true);
+		});
+		decompileThreadPool.execute(worker);
+		return result;
 	}
 
 	/**
@@ -234,7 +288,7 @@ public class DecompilerManager implements Service {
 			}
 			task.orTimeout(timeoutNanos, TimeUnit.NANOSECONDS);
 			try {
-				task.complete(decompileJvm(decompiler, workspace, info, false));
+				task.complete(decompileJvm(decompiler, workspace, info, false, false));
 			} catch (Throwable t) {
 				task.completeExceptionally(t);
 			}
@@ -249,18 +303,63 @@ public class DecompilerManager implements Service {
 
 	@Nonnull
 	private DecompileResult decompileJvm(@Nonnull JvmDecompiler decompiler, @Nonnull Workspace workspace,
-	                                     @Nonnull JvmClassInfo classInfo, boolean doCache) {
+	                                     @Nonnull JvmClassInfo classInfo, boolean doCache, boolean simplifyFlow) {
 		int effectiveHash = decompiler.getConfig().getHash() ^ (31 * config.computeFilterHash());
-		if (doCache) {
-			DecompileResult cachedResult = CachedDecompileProperty.get(classInfo, decompiler);
-			if (cachedResult != null) {
-				if (cachedResult.getConfigHash() == effectiveHash)
-					return cachedResult;
-				CachedDecompileProperty.remove(classInfo);
-			}
-		}
+		DecompileResult cached = doCache ? CachedDecompileProperty.get(classInfo, decompiler, simplifyFlow) : null;
+		if (cached != null && cached.getConfigHash() == effectiveHash)
+			return cached;
 
 		JvmClassInfo filteredClass = JvmBytecodeFilter.applyFilters(workspace, classInfo, Collections.singletonList(layeredJvmFilter));
+		DecompileResult result;
+		if (simplifyFlow) {
+			DecompilerFlowSimplifier.Result simplified = flowSimplifier.simplify(workspace, filteredClass);
+			if (Thread.currentThread().isInterrupted())
+				return new DecompileResult(effectiveHash);
+			if (simplified.changedMethods() == 0) {
+				result = renderOriginalSource(decompiler, workspace, classInfo, filteredClass, doCache, effectiveHash);
+			} else {
+				result = renderSource(decompiler, workspace, classInfo, simplified.classInfo(), effectiveHash)
+						.withSimplifiedMethodCount(simplified.changedMethods());
+				if (!Thread.currentThread().isInterrupted() &&
+						(result.getType() == DecompileResult.ResultType.FAILURE || !result.getDiagnostics().isEmpty())) {
+					DecompileResult original = renderOriginalSource(decompiler, workspace, classInfo, filteredClass, doCache, effectiveHash);
+					if (isBetter(original, result))
+						result = original;
+				}
+			}
+		} else {
+			result = renderSource(decompiler, workspace, classInfo, filteredClass, effectiveHash);
+		}
+		cacheResult(classInfo, decompiler, doCache, simplifyFlow, result);
+		return result;
+	}
+
+	private DecompileResult renderOriginalSource(JvmDecompiler decompiler, Workspace workspace, JvmClassInfo classInfo,
+	                                             JvmClassInfo filteredClass, boolean doCache, int effectiveHash) {
+		DecompileResult cached = doCache ? CachedDecompileProperty.get(classInfo, decompiler) : null;
+		if (cached != null && cached.getConfigHash() == effectiveHash)
+			return cached;
+		DecompileResult result = renderSource(decompiler, workspace, classInfo, filteredClass, effectiveHash);
+		cacheResult(classInfo, decompiler, doCache, false, result);
+		return result;
+	}
+
+	private static void cacheResult(JvmClassInfo classInfo, JvmDecompiler decompiler, boolean doCache,
+	                                boolean simplifyFlow, DecompileResult result) {
+		if (doCache && result.getType() != DecompileResult.ResultType.SKIPPED && !Thread.currentThread().isInterrupted())
+			CachedDecompileProperty.set(classInfo, decompiler, result, simplifyFlow);
+	}
+
+	private static boolean isBetter(DecompileResult original, DecompileResult simplified) {
+		return original.getType() == DecompileResult.ResultType.SUCCESS &&
+				(simplified.getType() != DecompileResult.ResultType.SUCCESS ||
+						original.getDiagnostics().size() < simplified.getDiagnostics().size());
+	}
+
+	private DecompileResult renderSource(JvmDecompiler decompiler, Workspace workspace, JvmClassInfo classInfo,
+	                                     JvmClassInfo filteredClass, int effectiveHash) {
+		if (Thread.currentThread().isInterrupted())
+			return new DecompileResult(effectiveHash);
 		DecompileResult result = decompiler.decompile(workspace, filteredClass);
 		String decompilation = result.getText();
 		if (result.getType() == DecompileResult.ResultType.SUCCESS && decompilation != null && !outputTextFilters.isEmpty()) {
@@ -268,10 +367,7 @@ public class DecompilerManager implements Service {
 				decompilation = textFilter.filter(workspace, classInfo, decompilation);
 			result = result.withText(decompilation);
 		}
-		result = result.withConfigHash(effectiveHash);
-		if (doCache && !Thread.currentThread().isInterrupted())
-			CachedDecompileProperty.set(classInfo, decompiler, result);
-		return result;
+		return result.withConfigHash(effectiveHash);
 	}
 
 	private record ExportResult(JvmClassInfo info, DecompileResult result, Throwable error) {}

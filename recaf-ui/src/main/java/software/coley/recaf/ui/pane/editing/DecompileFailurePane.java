@@ -31,7 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 
 /**
- * Method-level inspection of the class whose decompilation failed.
+ * Method-level inspection of original class bytecode.
  */
 final class DecompileFailurePane extends BorderPane {
 	private static final ExecutorService inspectionPool = ThreadPoolFactory.newFixedThreadPool("decompile-inspection", 2, true);
@@ -44,7 +44,8 @@ final class DecompileFailurePane extends BorderPane {
 	private String inspectionStatus = "";
 	private MethodBytecodeReport report;
 
-	DecompileFailurePane(JvmClassInfo info, Workspace workspace, JvmDecompiler decompiler, DecompileResult result) {
+	DecompileFailurePane(JvmClassInfo info, Workspace workspace, JvmDecompiler decompiler,
+	                     DecompileResult result, MethodMember initialMethod) {
 		getStyleClass().add("background");
 		decompilerDiagnostics = diagnostics(info, decompiler, result);
 		String[] names = {"instructions", "control-flow", "exception-regions", "diagnostics"};
@@ -86,9 +87,17 @@ final class DecompileFailurePane extends BorderPane {
 		setCenter(tabs);
 
 		methods.valueProperty().addListener((ob, old, cur) -> inspect(cur));
-		methods.getSelectionModel().selectFirst();
+		if (initialMethod != null)
+			select(initialMethod);
+		if (methods.getValue() == null)
+			methods.getSelectionModel().selectFirst();
 		if (targets.isEmpty())
 			inspect(null);
+	}
+
+	MethodMember selectedMethod() {
+		MethodTarget target = methods.getValue();
+		return target == null ? null : target.method();
 	}
 
 	void select(MethodMember method) {
@@ -98,8 +107,14 @@ final class DecompileFailurePane extends BorderPane {
 					&& target.method().getName().equals(method.getName())
 					&& target.method().getDescriptor().equals(method.getDescriptor())) {
 				methods.setValue(target);
-				break;
+				return;
 			}
+		}
+		if (owner instanceof JvmClassInfo jvmOwner) {
+			MethodTarget target = new MethodTarget(jvmOwner, method);
+			methods.getItems().add(target);
+			methods.setDisable(false);
+			methods.setValue(target);
 		}
 	}
 

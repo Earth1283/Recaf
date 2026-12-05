@@ -141,6 +141,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	private long lastTextChangeTimestamp;
 	private ClassPathNode path;
 	private Runnable queuedSelectionTask;
+	private volatile SelectionAfterParse selectionAfterParse;
 	private List<String> lineNeedles = List.of();
 	private String className;
 	private CompilationUnitModel unit;
@@ -170,6 +171,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 		if (lastFuture != null)
 			lastFuture.cancel(true);
 		queuedSelectionTask = null;
+		selectionAfterParse = null;
 		parseThreadPool.close();
 	}
 
@@ -250,6 +252,18 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 		if (!editor.getText().isBlank())
 			handleLongDurationChange();
 	}
+
+	/**
+	 * Schedules a parse and optionally restores the selected member in the replacement source.
+	 *
+	 * @param member Member to restore once the replacement source has been parsed.
+	 */
+	public void scheduleAstParse(@Nullable ClassMember member) {
+		selectionAfterParse = member == null ? null : new SelectionAfterParse(editor.getText(), member);
+		scheduleAstParse();
+	}
+
+	private record SelectionAfterParse(String source, ClassMember member) {}
 
 	/**
 	 * Narrows the next {@link #select(ClassMember) member selection} to one line of the member, which is the first
@@ -580,6 +594,16 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 					// Run queued selection task
 					if (queuedSelectionTask != null)
 						FxThreadUtil.run(queuedSelectionTask);
+
+					SelectionAfterParse selection = selectionAfterParse;
+					if (selection != null && selection.source().equals(text)) {
+						FxThreadUtil.run(() -> {
+							if (selectionAfterParse == selection && unit == resultingUnit && text.equals(editor.getText())) {
+								selectionAfterParse = null;
+								select(selection.member());
+							}
+						});
+					}
 				}
 			} catch (Throwable ex) {
 				long diffMs = (System.currentTimeMillis() - start);

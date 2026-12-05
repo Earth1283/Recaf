@@ -40,6 +40,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static org.objectweb.asm.Opcodes.*;
 
@@ -73,29 +74,7 @@ public class DispatcherInliningTransformer implements JvmClassTransformer {
 			return;
 		boolean changed = false;
 		for (MethodNode method : node.methods) {
-			int size = method.instructions.size();
-			if (size == 0 || size > MAX_INSTRUCTIONS ||
-					size * (method.maxLocals + (long) method.maxStack) > MAX_FRAME_SLOTS)
-				continue;
-			if (!hasSwitch(method) || AsmInsnUtil.hasLegacySubroutine(method))
-				continue;
-			DispatchPaths paths = new DispatchPaths(method);
-			List<Edge> edges = paths.findEdges();
-			if (edges.isEmpty())
-				continue;
-
-			ReInterpreter interpreter = context.newInterpreter(graph);
-			List<Transition> transitions;
-			try {
-				// Include every structural predecessor, even paths through opaque conditions.
-				Frame<ReValue>[] frames = new Analyzer<>(interpreter).analyze(node.name, method);
-				transitions = resolve(method, edges, frames, interpreter, paths);
-			} catch (AnalyzerException ex) {
-				continue;
-			}
-			if (!transitions.isEmpty()) {
-				for (Transition transition : transitions)
-					transition.apply(method.instructions);
+			if (inlineDispatchers(node.name, method, () -> context.newInterpreter(graph))) {
 				context.pruneDeadCode(node, method);
 				changed = true;
 			}
@@ -104,6 +83,41 @@ public class DispatcherInliningTransformer implements JvmClassTransformer {
 			context.setRecomputeFrames(node.name);
 			context.setNode(bundle, initialClassState, node);
 		}
+	}
+
+	/**
+	 * Redirects incoming dispatcher edges whose integer selector can be proven.
+	 * Callers are responsible for pruning unreachable code and recomputing frames after changes.
+	 *
+	 * @param owner Internal name of the declaring class.
+	 * @param method Method to simplify.
+	 * @param interpreterSupplier Interpreter, created only when a candidate edge needs analysis.
+	 * @return Whether any edges were redirected.
+	 */
+	public static boolean inlineDispatchers(@Nonnull String owner, @Nonnull MethodNode method,
+	                                        @Nonnull Supplier<ReInterpreter> interpreterSupplier) {
+		int size = method.instructions.size();
+		if (size == 0 || size > MAX_INSTRUCTIONS ||
+				size * (method.maxLocals + (long) method.maxStack) > MAX_FRAME_SLOTS ||
+				!hasSwitch(method) || AsmInsnUtil.hasLegacySubroutine(method))
+			return false;
+		DispatchPaths paths = new DispatchPaths(method);
+		List<Edge> edges = paths.findEdges();
+		if (edges.isEmpty())
+			return false;
+
+		ReInterpreter interpreter = interpreterSupplier.get();
+		List<Transition> transitions;
+		try {
+			// Include every structural predecessor, even paths through opaque conditions.
+			Frame<ReValue>[] frames = new Analyzer<>(interpreter).analyze(owner, method);
+			transitions = resolve(method, edges, frames, interpreter, paths);
+		} catch (AnalyzerException ex) {
+			return false;
+		}
+		for (Transition transition : transitions)
+			transition.apply(method.instructions);
+		return !transitions.isEmpty();
 	}
 
 	private static boolean hasSwitch(MethodNode method) {

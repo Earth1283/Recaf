@@ -48,14 +48,23 @@ public class EmptyControlFlowRemovingTransformer implements JvmClassTransformer 
 			return;
 		boolean dirty = false;
 		for (MethodNode method : node.methods) {
-			if (method.instructions != null && hasBranches(method.instructions)
-					&& (majorVersion > V1_5 || !AsmInsnUtil.hasLegacySubroutine(method)))
-				dirty |= new MethodFlow(method).simplify();
+			if (majorVersion > V1_5 || !AsmInsnUtil.hasLegacySubroutine(method))
+				dirty |= simplify(method);
 		}
 		if (dirty) {
 			context.setRecomputeFrames(initialClassState.getName());
 			context.setNode(bundle, initialClassState, node);
 		}
+	}
+
+	/**
+	 * Threads jump chains and removes empty branches. Callers must recompute frames after changes.
+	 *
+	 * @param method Method to simplify.
+	 * @return Whether any control flow changed.
+	 */
+	public static boolean simplify(@Nonnull MethodNode method) {
+		return method.instructions != null && hasBranches(method.instructions) && new MethodFlow(method).simplify();
 	}
 
 	private static boolean hasBranches(InsnList instructions) {

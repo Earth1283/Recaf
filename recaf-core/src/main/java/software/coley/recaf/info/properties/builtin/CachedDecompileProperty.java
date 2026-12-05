@@ -7,8 +7,8 @@ import software.coley.recaf.info.properties.BasicProperty;
 import software.coley.recaf.services.decompile.DecompileResult;
 import software.coley.recaf.services.decompile.Decompiler;
 
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Built in property to cache decompilation results for {@link software.coley.recaf.info.ClassInfo} instances,
@@ -36,14 +36,28 @@ public class CachedDecompileProperty extends BasicProperty<CachedDecompileProper
 	 */
 	public static void set(@Nonnull ClassInfo classInfo, @Nonnull Decompiler decompiler,
 						   @Nonnull DecompileResult result) {
-		Cache cache = classInfo.getPropertyValueOrNull(KEY);
-		if (cache == null) {
-			CachedDecompileProperty property = new CachedDecompileProperty();
-			classInfo.setProperty(property);
-			cache = property.value();
+		set(classInfo, decompiler, result, false);
+	}
+
+	/**
+	 * Stores a decompilation in the selected source view's cache.
+	 *
+	 * @param classInfo Class to cache.
+	 * @param decompiler Associated decompiler.
+	 * @param result Decompiler result.
+	 * @param simplified Whether this was requested for the simplified flow view.
+	 */
+	public static void set(@Nonnull ClassInfo classInfo, @Nonnull Decompiler decompiler,
+	                       @Nonnull DecompileResult result, boolean simplified) {
+		synchronized (classInfo) {
+			Cache cache = classInfo.getPropertyValueOrNull(KEY);
+			if (cache == null) {
+				CachedDecompileProperty property = new CachedDecompileProperty();
+				classInfo.setProperty(property);
+				cache = property.value();
+			}
+			cache.results.put(new CacheKey(decompiler.getName(), simplified), result);
 		}
-		// Save to cache
-		cache.save(decompiler.getName(), result);
 	}
 
 	/**
@@ -56,9 +70,23 @@ public class CachedDecompileProperty extends BasicProperty<CachedDecompileProper
 	 */
 	@Nullable
 	public static DecompileResult get(@Nonnull ClassInfo classInfo, @Nonnull Decompiler decompiler) {
-		Cache cache = classInfo.getPropertyValueOrNull(KEY);
-		if (cache == null) return null;
-		return cache.get(decompiler.getName());
+		return get(classInfo, decompiler, false);
+	}
+
+	/**
+	 * Reads the cached decompilation for a particular source view.
+	 *
+	 * @param classInfo Class to look up.
+	 * @param decompiler Associated decompiler.
+	 * @param simplified Whether this was requested for the simplified flow view.
+	 * @return Cached result, if present.
+	 */
+	@Nullable
+	public static DecompileResult get(@Nonnull ClassInfo classInfo, @Nonnull Decompiler decompiler, boolean simplified) {
+		synchronized (classInfo) {
+			Cache cache = classInfo.getPropertyValueOrNull(KEY);
+			return cache == null ? null : cache.results.get(new CacheKey(decompiler.getName(), simplified));
+		}
 	}
 
 	/**
@@ -66,7 +94,9 @@ public class CachedDecompileProperty extends BasicProperty<CachedDecompileProper
 	 * 		Info instance.
 	 */
 	public static void remove(@Nonnull ClassInfo info) {
-		info.removeProperty(KEY);
+		synchronized (info) {
+			info.removeProperty(KEY);
+		}
 	}
 
 	@Override
@@ -79,7 +109,7 @@ public class CachedDecompileProperty extends BasicProperty<CachedDecompileProper
 	 * Basic cache for decompiler results.
 	 */
 	public static class Cache {
-		private final Map<String, DecompileResult> implToCode = new HashMap<>();
+		private final Map<CacheKey, DecompileResult> results = new ConcurrentHashMap<>();
 
 		/**
 		 * @param decompilerId
@@ -88,7 +118,7 @@ public class CachedDecompileProperty extends BasicProperty<CachedDecompileProper
 		 * @return Decompiler result of prior run.
 		 */
 		public DecompileResult get(String decompilerId) {
-			return implToCode.get(decompilerId);
+			return results.get(new CacheKey(decompilerId, false));
 		}
 
 		/**
@@ -98,7 +128,9 @@ public class CachedDecompileProperty extends BasicProperty<CachedDecompileProper
 		 * 		Decompiler result to cache.
 		 */
 		public void save(String decompilerId, DecompileResult result) {
-			implToCode.put(decompilerId, result);
+			results.put(new CacheKey(decompilerId, false), result);
 		}
 	}
+
+	private record CacheKey(String decompilerId, boolean simplified) {}
 }

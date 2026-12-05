@@ -20,6 +20,7 @@ public class DecompileResult {
 	private final int configHash;
 	private final List<DecompileDiagnostic> diagnostics;
 	private final String decompilerName;
+	private final int simplifiedMethodCount;
 
 	/**
 	 * Constructor for a successful decompilation.
@@ -31,7 +32,7 @@ public class DecompileResult {
 	 * 		Used to determine if cached value in {@link CachedDecompileProperty} is up-to-date with current config.
 	 */
 	public DecompileResult(@Nonnull String text, int configHash) {
-		this(text, null, ResultType.SUCCESS, configHash, List.of(), null);
+		this(text, null, ResultType.SUCCESS, configHash, List.of(), null, 0);
 	}
 
 	/**
@@ -44,7 +45,7 @@ public class DecompileResult {
 	 * 		Used to determine if cached value in {@link CachedDecompileProperty} is up-to-date with current config.
 	 */
 	public DecompileResult(@Nonnull Throwable exception, int configHash) {
-		this("// " + StringUtil.traceToString(exception).replace("\n", "\n// "), exception, ResultType.FAILURE, configHash, List.of(), null);
+		this("// " + StringUtil.traceToString(exception).replace("\n", "\n// "), exception, ResultType.FAILURE, configHash, List.of(), null, 0);
 	}
 
 	/**
@@ -55,7 +56,7 @@ public class DecompileResult {
 	 * 		Used to determine if cached value in {@link CachedDecompileProperty} is up-to-date with current config.
 	 */
 	public DecompileResult(int configHash) {
-		this(null, null, ResultType.SKIPPED, configHash, List.of(), null);
+		this(null, null, ResultType.SKIPPED, configHash, List.of(), null, 0);
 	}
 
 	/**
@@ -66,7 +67,7 @@ public class DecompileResult {
 	 * 		Decompiled text.
 	 */
 	public DecompileResult(@Nonnull String text) {
-		this(text, null, ResultType.SKIPPED, 0, List.of(), null);
+		this(text, null, ResultType.SKIPPED, 0, List.of(), null, 0);
 	}
 
 	/**
@@ -84,15 +85,18 @@ public class DecompileResult {
 	 * 		Problems reported by the decompiler.
 	 * @param decompilerName
 	 * 		Producing engine, when selected by a composite decompiler.
+	 * @param simplifiedMethodCount
+	 * 		Number of methods simplified in the input to the producing engine.
 	 */
 	private DecompileResult(String text, Throwable exception, ResultType type, int configHash,
-	                        List<DecompileDiagnostic> diagnostics, String decompilerName) {
+	                        List<DecompileDiagnostic> diagnostics, String decompilerName, int simplifiedMethodCount) {
 		this.text = text;
 		this.exception = exception;
 		this.type = type;
 		this.configHash = configHash;
 		this.diagnostics = diagnostics;
 		this.decompilerName = decompilerName;
+		this.simplifiedMethodCount = simplifiedMethodCount;
 	}
 
 	/**
@@ -103,7 +107,7 @@ public class DecompileResult {
 	 */
 	@Nonnull
 	public DecompileResult withText(@Nonnull String text) {
-		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName);
+		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName, simplifiedMethodCount);
 	}
 
 	/**
@@ -116,7 +120,7 @@ public class DecompileResult {
 	DecompileResult withConfigHash(int configHash) {
 		if (this.configHash == configHash)
 			return this;
-		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName);
+		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName, simplifiedMethodCount);
 	}
 
 	/**
@@ -129,12 +133,26 @@ public class DecompileResult {
 	public DecompileResult withDiagnostics(@Nonnull List<DecompileDiagnostic> diagnostics) {
 		if (this.diagnostics.isEmpty() && diagnostics.isEmpty())
 			return this;
-		return new DecompileResult(text, exception, type, configHash, List.copyOf(diagnostics), decompilerName);
+		return new DecompileResult(text, exception, type, configHash, List.copyOf(diagnostics), decompilerName, simplifiedMethodCount);
 	}
 
 	@Nonnull
 	DecompileResult withDecompilerName(@Nonnull String decompilerName) {
-		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName);
+		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName, simplifiedMethodCount);
+	}
+
+	@Nonnull
+	DecompileResult withSimplifiedMethodCount(int count) {
+		if (simplifiedMethodCount == count)
+			return this;
+		return new DecompileResult(text, exception, type, configHash, diagnostics, decompilerName, count);
+	}
+
+	/**
+	 * @return Number of methods simplified in the bytecode used to produce this result.
+	 */
+	public int getSimplifiedMethodCount() {
+		return simplifiedMethodCount;
 	}
 
 	/**
@@ -199,7 +217,7 @@ public class DecompileResult {
 		if (!Objects.equals(exception, that.exception)) return false;
 		if (!diagnostics.equals(that.diagnostics)) return false;
 		if (!Objects.equals(decompilerName, that.decompilerName)) return false;
-		return type == that.type;
+		return type == that.type && simplifiedMethodCount == that.simplifiedMethodCount;
 	}
 
 	@Override
@@ -210,7 +228,7 @@ public class DecompileResult {
 		result = 31 * result + configHash;
 		result = 31 * result + diagnostics.hashCode();
 		result = 31 * result + Objects.hashCode(decompilerName);
-		return result;
+		return 31 * result + simplifiedMethodCount;
 	}
 
 	/**

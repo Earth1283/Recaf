@@ -58,15 +58,12 @@ public class OpaquePredicateFoldingTransformer implements JvmClassTransformer {
 		boolean dirty = false;
 		ClassNode node = context.getNode(bundle, initialClassState);
 		for (MethodNode method : node.methods) {
-			if (method.instructions == null || !hasPredicate(method.instructions)
-					|| ((node.version & 0xFFFF) <= V1_6 && hasLegacySubroutine(method)))
+			if (method.instructions == null || ((node.version & 0xFFFF) <= V1_6 && hasLegacySubroutine(method)))
 				continue;
 
 			while (foldPredicates(node, method)) {
 				context.pruneDeadCode(node, method);
 				dirty = true;
-				if (!hasPredicate(method.instructions))
-					break;
 			}
 		}
 		if (dirty) {
@@ -82,7 +79,16 @@ public class OpaquePredicateFoldingTransformer implements JvmClassTransformer {
 		return false;
 	}
 
-	private static boolean foldPredicates(ClassNode owner, MethodNode method) {
+	/**
+	 * Folds proven conditional jumps and switches. Callers must prune unreachable code and recompute frames.
+	 *
+	 * @param owner Declaring class.
+	 * @param method Method to simplify.
+	 * @return Whether any predicates were folded.
+	 */
+	public static boolean foldPredicates(@Nonnull ClassNode owner, @Nonnull MethodNode method) {
+		if (!hasPredicate(method.instructions))
+			return false;
 		Set<LabelNode> boundaries = new HashSet<>();
 		for (TryCatchBlockNode block : method.tryCatchBlocks) {
 			boundaries.add(block.start);

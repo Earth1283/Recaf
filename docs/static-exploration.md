@@ -2,6 +2,17 @@
 
 Three separate tools are available under **Analysis**. They inspect JVM bytecode without running plugin classes.
 
+## Inspect a class in the Java editor
+
+Use **Simplify flow** above the Java source to open a read-only preview of the current class. The preview redirects
+proven integer dispatcher transitions, folds constant conditions, threads jump chains, and removes unreachable
+blocks. Runtime-dependent selections remain visible. The preview reports how many methods were simplified and leaves
+the workspace bytecode available for comparison. Toggle it again to return to editable source.
+
+Use **Inspect bytecode** from either source view to open the current method's original instructions, control flow, and
+exception regions in the same editor. **Show source** takes you back to the method. Recaf uses a bounded analysis for
+the preview, so large or unsupported methods may still need the workspace-wide cleanup below.
+
 ## Simplify control flow
 
 **Analysis → Deobfuscation → Simplify control flow** opens a deobfuscation preview configured with constant folding,
