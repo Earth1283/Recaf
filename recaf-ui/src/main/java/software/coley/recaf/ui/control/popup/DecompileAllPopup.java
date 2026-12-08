@@ -56,6 +56,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Predicate;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -73,6 +74,7 @@ public class DecompileAllPopup extends RecafStage {
 	private final BooleanProperty inProgressProperty = new SimpleBooleanProperty();
 	private Predicate<String> namePredicate = name -> true;
 	private ClassBundle<?> targetBundle;
+	private CompletableFuture<Void> activeBatch;
 
 	@Inject
 	public DecompileAllPopup(@Nonnull DecompilerManager decompilerManager,
@@ -109,8 +111,8 @@ public class DecompileAllPopup extends RecafStage {
 		Button decompileButton = new ActionButton(CarbonIcons.SAVE_SERIES, Lang.getBinding("menu.file.decompileall"), () -> {
 			try {
 				inProgressProperty.setValue(true);
-				progress.setProgress(0);
-				status.setText("");
+				progress.setProgress(ProgressBar.INDETERMINATE_PROGRESS);
+				status.setText("Scanning workspace classes...");
 
 				// Determine which classes to decompile.
 				//
@@ -142,25 +144,42 @@ public class DecompileAllPopup extends RecafStage {
 
 				int targetCount = targetClasses.size();
 				if (targetCount == 0) {
+					progress.setProgress(0);
 					status.setText(Lang.get("menu.file.decompileall.empty"));
 					inProgressProperty.setValue(false);
 					return;
 				}
 
+				ProgressTracker tracker = new ProgressTracker(targetClasses);
+				progress.setProgress(0);
+				status.setText("Decompiling 0 / " + targetCount + " (0%)...");
+
 				Path path = pathProperty.get();
 				ArchiveSink archive = new ArchiveSink(path);
 				Duration timeout = Duration.ofSeconds(decompilerPaneConfig.getTimeoutSeconds().getValue());
-				decompilerManager.decompileBatch(decompilerProperty.getValue(), workspace, targetClasses, timeout, (info, result) -> {
-					int oldPercent = 100 * archive.processed / targetCount;
+				CompletableFuture<Void> batch = decompilerManager.decompileBatch(decompilerProperty.getValue(), workspace, targetClasses, timeout, (info, result) -> {
 					try {
 						archive.accept(info, result);
 					} catch (IOException ex) {
 						throw new UncheckedIOException(ex);
 					}
-					int percent = 100 * ++archive.processed / targetCount;
-					if (percent != oldPercent)
-						FxThreadUtil.run(() -> progress.setProgress(percent / 100.0));
-				}).whenCompleteAsync((ignored, error) -> {
+					archive.processed++;
+					if (tracker.recordAndShouldUpdateUi(info)) {
+						double barProgress = tracker.barProgress();
+						int pct = tracker.percent();
+						int done = tracker.processed();
+						String currentName = info.getName();
+						FxThreadUtil.run(() -> {
+							progress.setProgress(barProgress);
+							status.setText(done >= targetCount
+									? "Finalizing archive..."
+									: String.format("Decompiling %d / %d (%d%%) \u2014 %s", done, targetCount, pct, currentName));
+						});
+					}
+				});
+				activeBatch = batch;
+				batch.whenCompleteAsync((ignored, error) -> {
+					activeBatch = null;
 					try (archive) {
 						if (error != null)
 							throw new IllegalStateException("Could not process decompilation results", error);
@@ -168,6 +187,7 @@ public class DecompileAllPopup extends RecafStage {
 					} catch (Exception ex) {
 						logger.error("Failed to export decompiled classes to '{}'", path, ex);
 						FxThreadUtil.run(() -> {
+							progress.setProgress(0);
 							status.setText(Lang.get("menu.file.decompileall.error"));
 							inProgressProperty.setValue(false);
 						});
@@ -175,6 +195,7 @@ public class DecompileAllPopup extends RecafStage {
 					}
 
 					FxThreadUtil.run(() -> {
+						progress.setProgress(1.0);
 						inProgressProperty.setValue(false);
 						if (archive.written == 0)
 							status.setText(Lang.get("menu.file.decompileall.nooutput"));
@@ -187,9 +208,15 @@ public class DecompileAllPopup extends RecafStage {
 				});
 			} catch (Throwable t) {
 				logger.error("Failed to schedule all classes for decompilation", t);
+				progress.setProgress(0);
 				status.setText(Lang.get("menu.file.decompileall.error"));
 				inProgressProperty.setValue(false);
 			}
+		});
+		setOnCloseRequest(e -> {
+			CompletableFuture<Void> batch = activeBatch;
+			if (batch != null)
+				batch.cancel(true);
 		});
 		decompileButton.disableProperty().bind(pathProperty.isNull().or(inProgressProperty));
 		pathButton.disableProperty().bind(inProgressProperty);
@@ -244,6 +271,65 @@ public class DecompileAllPopup extends RecafStage {
 	 */
 	public void setNamePredicate(@Nonnull Predicate<String> namePredicate) {
 		this.namePredicate = namePredicate;
+	}
+
+	/**
+	 * Bytecode-size-weighted progress tracker so small interfaces do not race the progress bar to 95%
+	 * before large classes are decompiled, and the finalization step is reserved until archive publish.
+	 */
+	static final class ProgressTracker {
+		private static final long CLASS_OVERHEAD_BYTES = 256L;
+		private static final double DECOMPILE_MAX_BAR_PROGRESS = 0.98;
+		private static final long MIN_UI_INTERVAL_NANOS = 50_000_000L;
+		private final int totalClasses;
+		private final long totalWeight;
+		private int processedClasses;
+		private long completedWeight;
+		private double lastUiRatio = -1.0;
+		private long lastUiNanos;
+
+		ProgressTracker(@Nonnull List<JvmClassInfo> classes) {
+			this.totalClasses = classes.size();
+			long weight = 0L;
+			for (JvmClassInfo cls : classes)
+				weight += weightOf(cls);
+			this.totalWeight = Math.max(1L, weight);
+		}
+
+		private static long weightOf(@Nonnull JvmClassInfo cls) {
+			return CLASS_OVERHEAD_BYTES + cls.getBytecode().length;
+		}
+
+		boolean recordAndShouldUpdateUi(@Nonnull JvmClassInfo cls) {
+			processedClasses++;
+			completedWeight = Math.min(totalWeight, completedWeight + weightOf(cls));
+			double ratio = ratio();
+			long now = System.nanoTime();
+			if (processedClasses >= totalClasses
+					|| ratio - lastUiRatio >= 0.002
+					|| now - lastUiNanos >= MIN_UI_INTERVAL_NANOS) {
+				lastUiRatio = ratio;
+				lastUiNanos = now;
+				return true;
+			}
+			return false;
+		}
+
+		double ratio() {
+			return Math.clamp((double) completedWeight / totalWeight, 0.0, 1.0);
+		}
+
+		double barProgress() {
+			return ratio() * DECOMPILE_MAX_BAR_PROGRESS;
+		}
+
+		int percent() {
+			return (int) Math.round(barProgress() * 100.0);
+		}
+
+		int processed() {
+			return processedClasses;
+		}
 	}
 
 	/**

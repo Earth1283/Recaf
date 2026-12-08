@@ -41,9 +41,12 @@ import software.coley.recaf.path.ClassMemberPathNode;
 import software.coley.recaf.path.ClassPathNode;
 import software.coley.recaf.path.LocalVariablePathNode;
 import software.coley.recaf.path.PathNode;
+import software.coley.observables.ChangeListener;
 import software.coley.recaf.services.cell.CellConfigurationService;
 import software.coley.recaf.services.cell.context.ContextMenuProviderService;
 import software.coley.recaf.services.cell.context.ContextSource;
+import software.coley.recaf.services.comment.CommentManager;
+import software.coley.recaf.services.comment.CommentUpdateListener;
 import software.coley.recaf.services.inheritance.InheritanceGraph;
 import software.coley.recaf.services.inheritance.InheritanceGraphService;
 import software.coley.recaf.services.inheritance.InheritanceVertex;
@@ -51,6 +54,7 @@ import software.coley.recaf.services.navigation.Actions;
 import software.coley.recaf.services.navigation.ClassNavigable;
 import software.coley.recaf.services.navigation.Navigable;
 import software.coley.recaf.services.navigation.UpdatableNavigable;
+import software.coley.recaf.services.search.SearchService;
 import software.coley.recaf.services.source.AstResolveResult;
 import software.coley.recaf.services.source.AstService;
 import software.coley.recaf.services.source.ResolverAdapter;
@@ -60,15 +64,22 @@ import software.coley.recaf.ui.control.FontIconView;
 import software.coley.recaf.ui.control.richtext.Editor;
 import software.coley.recaf.ui.control.richtext.VariableValueHover;
 import software.coley.recaf.ui.control.richtext.EditorComponent;
+import software.coley.recaf.ui.control.richtext.codelens.CodeLensGraphicFactory;
+import software.coley.recaf.ui.control.richtext.codelens.CodeLensItem;
+import software.coley.recaf.ui.control.richtext.codelens.CodeLensTracking;
 import software.coley.recaf.ui.control.richtext.folding.FoldGutterGraphicFactory;
 import software.coley.recaf.ui.control.richtext.folding.FoldRegion;
 import software.coley.recaf.ui.control.richtext.folding.FoldTracking;
 import software.coley.recaf.ui.control.richtext.inheritance.Inheritance;
 import software.coley.recaf.ui.control.richtext.inheritance.InheritanceGutterGraphicFactory;
 import software.coley.recaf.ui.control.richtext.inheritance.InheritanceTracking;
+import software.coley.recaf.ui.control.richtext.inlay.InlayHint;
+import software.coley.recaf.ui.control.richtext.inlay.InlayHintGraphicFactory;
+import software.coley.recaf.ui.control.richtext.inlay.InlayHintTracking;
 import software.coley.recaf.ui.control.richtext.suggest.java.JavaCompletionContext;
 import software.coley.recaf.ui.pane.editing.ToolsContainerComponent;
 import software.coley.recaf.ui.pane.editing.assembler.AssemblerContextActionSupport;
+import software.coley.recaf.ui.pane.editing.jvm.DecompilerPaneConfig;
 import software.coley.recaf.ui.pane.editing.tabs.FieldsAndMethodsPane;
 import software.coley.recaf.util.EscapeUtil;
 import software.coley.recaf.util.FxThreadUtil;
@@ -127,15 +138,47 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	private final AstAvailabilityButton astAvailabilityButton = new AstAvailabilityButton();
 	private final InheritanceTracking inheritanceTracking = new InheritanceTracking();
 	private final FoldTracking foldTracking = new FoldTracking();
+	private final InlayHintTracking inlayHintTracking = new InlayHintTracking();
+	private final CodeLensTracking codeLensTracking = new CodeLensTracking();
 	private final VariableValueHover variableHover = new VariableValueHover(this::resolveVariableValue);
 	private final FoldGutterGraphicFactory foldGutterGraphicFactory = new FoldGutterGraphicFactory();
+	private final InlayHintGraphicFactory inlayHintGraphicFactory = new InlayHintGraphicFactory();
+	private final CodeLensGraphicFactory codeLensGraphicFactory = new CodeLensGraphicFactory();
 	private final InheritanceGutterGraphicFactory inheritanceGutterGraphicFactory;
 	private final CellConfigurationService cellConfigurationService;
 	private final JavaContextActionManager contextManager;
 	private final AstService astService;
+	private final CommentManager commentManager;
+	private final SearchService searchService;
+	private final Actions actions;
+	private final DecompilerPaneConfig decompileConfig;
 	private final InheritanceGraph graph;
 	private final Workspace workspace;
 	private final Parser parser;
+	private final java.util.concurrent.atomic.AtomicLong codeLensGeneration = new java.util.concurrent.atomic.AtomicLong();
+	private final ChangeListener<Boolean> inlayConfigListener = (ob, old, cur) -> populateInlayHints();
+	private final ChangeListener<Boolean> codeLensConfigListener = (ob, old, cur) -> populateCodeLens();
+	private final CommentUpdateListener commentUpdateListener = new CommentUpdateListener() {
+		@Override
+		public void onClassCommentUpdated(@Nonnull ClassPathNode updatedPath, @Nullable String comment) {
+			if (path != null && path.getValue().getName().equals(updatedPath.getValue().getName()))
+				populateCodeLens();
+		}
+
+		@Override
+		public void onFieldCommentUpdated(@Nonnull ClassMemberPathNode updatedPath, @Nullable String comment) {
+			ClassPathNode owner = updatedPath.getParent();
+			if (path != null && owner != null && path.getValue().getName().equals(owner.getValue().getName()))
+				populateCodeLens();
+		}
+
+		@Override
+		public void onMethodCommentUpdated(@Nonnull ClassMemberPathNode updatedPath, @Nullable String comment) {
+			ClassPathNode owner = updatedPath.getParent();
+			if (path != null && owner != null && path.getValue().getName().equals(owner.getValue().getName()))
+				populateCodeLens();
+		}
+	};
 	private Future<?> lastFuture;
 	private String lastParsedSource;
 	private long lastTextChangeTimestamp;
@@ -155,12 +198,19 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	                                @Nonnull JavaContextActionManager contextManager,
 	                                @Nonnull AstService astService,
 	                                @Nonnull InheritanceGraphService graphService,
+	                                @Nonnull CommentManager commentManager,
+	                                @Nonnull SearchService searchService,
 	                                @Nonnull Actions actions,
+	                                @Nonnull DecompilerPaneConfig decompileConfig,
 	                                @Nonnull WorkspaceManager workspaceManager) {
 		this.inheritanceGutterGraphicFactory = new InheritanceGutterGraphicFactory(cellConfigurationService, actions);
 		this.cellConfigurationService = cellConfigurationService;
 		this.contextManager = contextManager;
 		this.astService = astService;
+		this.commentManager = commentManager;
+		this.searchService = searchService;
+		this.actions = actions;
+		this.decompileConfig = decompileConfig;
 		this.workspace = workspaceManager.getCurrent();
 		this.graph = graphService.getOrCreateInheritanceGraph(workspace);
 		parser = astService.getSharedJavaParser();
@@ -168,6 +218,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 	@PreDestroy
 	private void cleanup() {
+		codeLensGeneration.incrementAndGet();
 		if (lastFuture != null)
 			lastFuture.cancel(true);
 		queuedSelectionTask = null;
@@ -577,9 +628,14 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 					astAvailabilityButton.setUnavailable();
 					inheritanceTracking.clear();
 					foldTracking.clear();
+					inlayHintTracking.clear();
+					codeLensTracking.clear();
 
 					//redraw to remove any stale gutters
-					FxThreadUtil.run(() -> editor.redrawParagraphGraphics());
+					FxThreadUtil.run(() -> {
+						codeLensTracking.syncParagraphStyles();
+						editor.redrawParagraphGraphics();
+					});
 				} else {
 					unit = resultingUnit;
 					ResolverAdapter newResolver = astService.newJavaResolver(workspace, getPath(), resultingUnit);
@@ -590,6 +646,8 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 					astAvailabilityButton.setAvailable();
 					populateInheritanceTracking();
 					populateFoldTracking();
+					populateInlayHints();
+					populateCodeLens();
 
 					// Run queued selection task
 					if (queuedSelectionTask != null)
@@ -748,6 +806,80 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	}
 
 	/**
+	 * Parse the AST for inlay hints and update {@link #inlayHintTracking}.
+	 */
+	private void populateInlayHints() {
+		if (!decompileConfig.getShowInlayHints().getValue()) {
+			inlayHintTracking.clear();
+			if (editor != null)
+				FxThreadUtil.run(() -> editor.redrawParagraphGraphics());
+			return;
+		}
+		CompilationUnitModel localUnit = unit;
+		ResolverAdapter localResolver = resolver;
+		if (localUnit == null || editor == null)
+			return;
+		CompletableFuture.supplyAsync(() -> JavaInlayHints.collect(localUnit, localResolver), ThreadUtil.executor())
+				.thenAcceptAsync(hints -> {
+					if (unit != localUnit || editor == null)
+						return;
+					inlayHintTracking.clear();
+					inlayHintTracking.addItems(hints);
+					editor.redrawParagraphGraphics();
+				}, FxThreadUtil.executor())
+				.exceptionally(t -> {
+					logger.error("Failed to compute inlay hints", t);
+					return null;
+				});
+	}
+
+	/**
+	 * Collect CodeLens reference counts and saved comments for declarations and update {@link #codeLensTracking}.
+	 */
+	private void populateCodeLens() {
+		boolean showRefs = decompileConfig.getShowCodeLensReferences().getValue();
+		boolean showComments = decompileConfig.getShowCodeLensComments().getValue();
+		if (!showRefs && !showComments) {
+			codeLensGeneration.incrementAndGet();
+			codeLensTracking.clear();
+			if (editor != null) {
+				FxThreadUtil.run(() -> {
+					codeLensTracking.syncParagraphStyles();
+					editor.redrawParagraphGraphics();
+				});
+			}
+			return;
+		}
+		CompilationUnitModel localUnit = unit;
+		ResolverAdapter localResolver = resolver;
+		if (localUnit == null || localResolver == null || editor == null)
+			return;
+
+		long gen = codeLensGeneration.incrementAndGet();
+		CompletableFuture.supplyAsync(() -> JavaCodeLens.collect(
+				localUnit,
+				localResolver,
+				workspace,
+				commentManager,
+				searchService,
+				actions,
+				showRefs,
+				showComments,
+				() -> codeLensGeneration.get() != gen || editor == null
+		), ThreadUtil.executor()).thenAcceptAsync(items -> {
+			if (codeLensGeneration.get() != gen || unit != localUnit || editor == null)
+				return;
+			codeLensTracking.clear();
+			codeLensTracking.addItems(items);
+			codeLensTracking.syncParagraphStyles();
+			editor.redrawParagraphGraphics();
+		}, FxThreadUtil.executor()).exceptionally(t -> {
+			logger.error("Failed to compute CodeLens headers", t);
+			return null;
+		});
+	}
+
+	/**
 	 * Adds a fold region for the given offset range.
 	 *
 	 * @param regions
@@ -862,9 +994,11 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 		this.editor = editor;
 		variableHover.install(editor);
 
-		// Setup inheritance and fold tracking first. They will receive text change events before us.
+		// Setup inheritance, fold, inlay hint, and CodeLens tracking first.
 		inheritanceTracking.install(editor);
 		foldTracking.install(editor);
+		inlayHintTracking.install(editor);
+		codeLensTracking.install(editor);
 
 		// Now we register our own text change listeners.
 		editor.getTextChangeEventStream()
@@ -879,6 +1013,16 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 		// Setup code folding gutter graphics/tracking.
 		editor.setComponent(FoldTracking.COMPONENT_KEY, foldTracking);
 		editor.getRootLineGraphicFactory().addLineGraphicFactory(foldGutterGraphicFactory);
+
+		// Setup inlay hints and CodeLens headers.
+		editor.setComponent(InlayHintTracking.COMPONENT_KEY, inlayHintTracking);
+		editor.getRootLineGraphicFactory().addLineGraphicFactory(inlayHintGraphicFactory);
+		editor.setComponent(CodeLensTracking.COMPONENT_KEY, codeLensTracking);
+		editor.getRootLineGraphicFactory().addLineGraphicFactory(codeLensGraphicFactory);
+		commentManager.addCommentListener(commentUpdateListener);
+		decompileConfig.getShowInlayHints().addChangeListener(inlayConfigListener);
+		decompileConfig.getShowCodeLensReferences().addChangeListener(codeLensConfigListener);
+		decompileConfig.getShowCodeLensComments().addChangeListener(codeLensConfigListener);
 
 		// Setup context-menu on right-click.
 		CodeArea area = editor.getCodeArea();
@@ -943,14 +1087,25 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 	@Override
 	public void uninstall(@Nonnull Editor editor) {
+		commentManager.removeCommentListener(commentUpdateListener);
+		decompileConfig.getShowInlayHints().removeChangeListener(inlayConfigListener);
+		decompileConfig.getShowCodeLensReferences().removeChangeListener(codeLensConfigListener);
+		decompileConfig.getShowCodeLensComments().removeChangeListener(codeLensConfigListener);
+		codeLensGeneration.incrementAndGet();
 		variableHover.uninstall(editor);
 		inheritanceTracking.uninstall(editor);
 		foldTracking.uninstall(editor);
+		inlayHintTracking.uninstall(editor);
+		codeLensTracking.uninstall(editor);
 		editor.getRootLineGraphicFactory().removeLineGraphicFactory(inheritanceGutterGraphicFactory);
 		editor.getRootLineGraphicFactory().removeLineGraphicFactory(foldGutterGraphicFactory);
+		editor.getRootLineGraphicFactory().removeLineGraphicFactory(inlayHintGraphicFactory);
+		editor.getRootLineGraphicFactory().removeLineGraphicFactory(codeLensGraphicFactory);
 		editor.getCodeArea().setOnContextMenuRequested(null);
 		editor.setComponent(InheritanceTracking.COMPONENT_KEY, null);
 		editor.setComponent(FoldTracking.COMPONENT_KEY, null);
+		editor.setComponent(InlayHintTracking.COMPONENT_KEY, null);
+		editor.setComponent(CodeLensTracking.COMPONENT_KEY, null);
 		this.editor = null;
 	}
 

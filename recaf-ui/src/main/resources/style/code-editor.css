@@ -94,3 +94,45 @@ Thus, lines [2-4] will be matched lines, and 1, 5+ will be unmatched.
 .code-area .preview-diff-header {
     -fx-fill: -color-accent-fg;
 }
+
+/*
+===================================== Inlay hints ====================================
+*/
+.code-area .inlay-hint {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 10.5px;
+    -fx-padding: 0 5 0 5;
+    -fx-background-radius: 4px;
+    -fx-background-color: rgba(128, 128, 128, 0.16);
+    -fx-text-fill: -color-fg-muted;
+}
+.code-area .inlay-hint-parameter {
+    -fx-background-color: rgba(100, 149, 237, 0.14);
+}
+.code-area .inlay-hint-literal {
+    -fx-background-color: rgba(210, 168, 80, 0.16);
+}
+.code-area .inlay-hint-synthetic {
+    -fx-background-color: rgba(186, 120, 220, 0.16);
+}
+
+/*
+================================== CodeLens headers ==================================
+*/
+.code-area .paragraph-box.codelens-line {
+    -fx-padding: 18 0 -0.5 0;
+}
+.code-area .codelens-item {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 10.5px;
+    -fx-text-fill: -color-fg-muted;
+    -fx-opacity: 0.82;
+}
+.code-area .codelens-item:hover {
+    -fx-text-fill: -color-accent-fg;
+    -fx-underline: true;
+    -fx-opacity: 1.0;
+}
+.code-area .codelens-comment {
+    -fx-font-style: italic;
+}

@@ -36,6 +36,14 @@ public interface LineGraphicFactory extends EditorComponent, Comparable<LineGrap
 	 */
 	int P_LINE_PROBLEM_SQUIGGLES = 101;
 	/**
+	 * Priority for {@link software.coley.recaf.ui.control.richtext.inlay.InlayHintGraphicFactory}.
+	 */
+	int P_LINE_INLAY_HINTS = 102;
+	/**
+	 * Priority for {@link software.coley.recaf.ui.control.richtext.codelens.CodeLensGraphicFactory}.
+	 */
+	int P_LINE_CODELENS = 150;
+	/**
 	 * Priority for {@link ProblemSquiggleGraphicFactory}.
 	 */
 	int P_LINE_INHERITANCES = 200;

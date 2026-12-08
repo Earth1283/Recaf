@@ -793,12 +793,15 @@ public class DeobfuscationWindow extends RecafStage {
 			// The 'apply' button is configured to run asynchronously, so this callback is not on the FX thread.
 			// This is why we have the wrapping run call above.
 			if (newFeedback != null) {
-				// Basic progress bar + label to display how far along the transformation process is.
+				// Basic progress bar + labels to display the active transformer and pass progress.
 				Button cancel = new ActionButton(CarbonIcons.CLOSE, Lang.getBinding("dialog.cancel"), newFeedback::cancel).once();
+				Label transformerLabel = new Label("Preparing...");
+				transformerLabel.getStyleClass().add(Styles.TEXT_SUBTLE);
+				transformerLabel.setMaxWidth(360);
 				Label label = new Label();
-				label.setMinWidth(200);
+				label.setMinWidth(220);
 				ProgressBar progressBar = new ProgressBar(0);
-				progressBar.setMinWidth(250);
+				progressBar.setMinWidth(340);
 
 				// Manually sizing the controls above is easier than messing with auto-sizing.
 				// I've tried various approaches with the GridPane, and it refuses to expand the progress bar properly.
@@ -807,11 +810,12 @@ public class DeobfuscationWindow extends RecafStage {
 				content.setAlignment(Pos.CENTER);
 				content.setPadding(new Insets(20));
 				content.setHgap(10);
-				content.setVgap(20);
+				content.setVgap(10);
 				content.add(progressBar, 0, 0, 2, 1);
-				content.add(label, 0, 1);
-				content.add(cancel, 1, 1);
-				content.setMinSize(400, 100);
+				content.add(transformerLabel, 0, 1, 2, 1);
+				content.add(label, 0, 2);
+				content.add(cancel, 1, 2);
+				content.setMinSize(400, 120);
 
 				// Attach an observer that throttles progress updates to the UI thread.
 				newFeedback.observer = new FullFeedback.FeedbackObserver() {
@@ -824,9 +828,16 @@ public class DeobfuscationWindow extends RecafStage {
 							lastUpdate = now;
 							FxThreadUtil.run(() -> {
 								int classes = newFeedback.classesVisited.size();
-								int maxClasses = newFeedback.maxClasses;
-								progressBar.setProgress((double) classes / maxClasses);
-								label.setText(classes + " / " + maxClasses + " (Pass: " + newFeedback.currentPass + ")");
+								int maxClasses = Math.max(1, newFeedback.maxClasses);
+								int tIdx = Math.max(1, newFeedback.transformerIndex);
+								int tTotal = Math.max(tIdx, newFeedback.totalTransformers);
+								double passProgress = ((tIdx - 1) + Math.min(1.0, (double) classes / maxClasses)) / tTotal;
+								progressBar.setProgress(passProgress);
+								ClassTransformer ct = newFeedback.currentTransformer;
+								transformerLabel.setText(ct == null
+										? "Transformer " + tIdx + " / " + tTotal
+										: "Transformer (" + tIdx + "/" + tTotal + "): " + ct.identifier());
+								label.setText("Pass " + newFeedback.currentPass + " \u00b7 " + classes + " / " + maxClasses);
 							});
 						}
 					}
@@ -1509,7 +1520,7 @@ public class DeobfuscationWindow extends RecafStage {
 		try {
 			List<Class<? extends JvmClassTransformer>> types = transformerTypes();
 			TransformationParameters parameters = buildParameters();
-			FullFeedback feedback = new FullFeedback();
+			FullFeedback feedback = new FullFeedback(types.size());
 			transformRunning.set(true);
 			transformFeedback.set(feedback);
 			applier.setMaxPasses(maxPasses.get());
@@ -1828,10 +1839,17 @@ public class DeobfuscationWindow extends RecafStage {
 		private final Set<ClassBundle<?>> targetBundles = Collections.newSetFromMap(new IdentityHashMap<>());
 		private final Set<String> classesVisited = Collections.newSetFromMap(new ConcurrentHashMap<>());
 		private final BiPredicate<ClassTransformer, ClassInfo> scope = fullScope();
+		private final int totalTransformers;
+		private ClassTransformer currentTransformer;
+		private int transformerIndex;
 		private int currentPass;
 		private int maxClasses;
 		private boolean cancelled;
 		private FeedbackObserver observer;
+
+		private FullFeedback(int totalTransformers) {
+			this.totalTransformers = Math.max(1, totalTransformers);
+		}
 
 		/**
 		 * Requests cancellation of the running transformation.
@@ -1849,7 +1867,28 @@ public class DeobfuscationWindow extends RecafStage {
 		public boolean shouldTransform(@Nonnull Workspace workspace, @Nonnull WorkspaceResource resource,
 		                               @Nonnull ClassBundle<?> bundle, @Nonnull ClassInfo classInfo,
 		                               @Nonnull ClassTransformer transformer, int pass) {
-			return scope.test(transformer, classInfo);
+			if (!scope.test(transformer, classInfo))
+				return false;
+			advancePhaseIfNeeded(transformer, pass);
+			return true;
+		}
+
+		private void advancePhaseIfNeeded(@Nonnull ClassTransformer transformer, int pass) {
+			synchronized (this) {
+				if (currentPass != pass) {
+					currentPass = pass;
+					currentTransformer = null;
+					transformerIndex = 0;
+					classesVisited.clear();
+				}
+				if (currentTransformer != transformer) {
+					currentTransformer = transformer;
+					transformerIndex++;
+					classesVisited.clear();
+					if (observer != null)
+						observer.update();
+				}
+			}
 		}
 
 		@Override
@@ -1873,11 +1912,8 @@ public class DeobfuscationWindow extends RecafStage {
 		public void onTransformed(@Nonnull Workspace workspace, @Nonnull WorkspaceResource resource,
 		                          @Nonnull ClassBundle<?> bundle, @Nonnull ClassInfo classInfo,
 		                          @Nonnull ClassTransformer transformer, int pass) {
-			// Reset per-pass tracking.
-			if (currentPass != pass) {
-				currentPass = pass;
-				classesVisited.clear();
-			}
+			// Reset per-pass and per-transformer tracking so progress doesn't stick at maxClasses/maxClasses after transformer #1.
+			advancePhaseIfNeeded(transformer, pass);
 
 			// Update max class count based on unique bundles seen.
 			synchronized (targetBundles) {

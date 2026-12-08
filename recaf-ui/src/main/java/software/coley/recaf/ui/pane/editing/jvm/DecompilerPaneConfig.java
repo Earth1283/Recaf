@@ -22,12 +22,18 @@ import software.coley.recaf.util.DevDetection;
 public class DecompilerPaneConfig extends BasicConfigContainer {
 	private final ObservableInteger timeoutSeconds = new ObservableInteger(60);
 	private final ObservableBoolean useMappingAcceleration = new ObservableBoolean(false);
+	private final ObservableBoolean showInlayHints = new ObservableBoolean(true);
+	private final ObservableBoolean showCodeLensReferences = new ObservableBoolean(true);
+	private final ObservableBoolean showCodeLensComments = new ObservableBoolean(true);
 
 	@Inject
 	public DecompilerPaneConfig() {
 		super(ConfigGroups.SERVICE_UI, "decompile-pane" + CONFIG_SUFFIX);
 		addValue(new BasicConfigValue<>("timeout-seconds", int.class, timeoutSeconds));
 		addValue(new BasicConfigValue<>("mapping-acceleration", boolean.class, useMappingAcceleration));
+		addValue(new BasicConfigValue<>("inlay-hints", boolean.class, showInlayHints));
+		addValue(new BasicConfigValue<>("codelens-references", boolean.class, showCodeLensReferences));
+		addValue(new BasicConfigValue<>("codelens-comments", boolean.class, showCodeLensComments));
 	}
 
 	/**
@@ -45,5 +51,29 @@ public class DecompilerPaneConfig extends BasicConfigContainer {
 	@Nonnull
 	public ObservableBoolean getUseMappingAcceleration() {
 		return useMappingAcceleration;
+	}
+
+	/**
+	 * @return {@code true} to display AST-derived inlay hints at the end of decompiled Java lines.
+	 */
+	@Nonnull
+	public ObservableBoolean getShowInlayHints() {
+		return showInlayHints;
+	}
+
+	/**
+	 * @return {@code true} to display CodeLens reference counts above declarations.
+	 */
+	@Nonnull
+	public ObservableBoolean getShowCodeLensReferences() {
+		return showCodeLensReferences;
+	}
+
+	/**
+	 * @return {@code true} to display CodeLens comment previews above declarations.
+	 */
+	@Nonnull
+	public ObservableBoolean getShowCodeLensComments() {
+		return showCodeLensComments;
 	}
 }

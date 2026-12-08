@@ -53,6 +53,21 @@ class DecompileArchiveTest {
 		}
 	}
 
+	@Test
+	void progressTrackerWeightsByBytecodeSizeAndReservesFinalization() throws IOException {
+		var small = createEmptyClass("a/Small");
+		var large = software.coley.recaf.test.TestClassUtils.fromRuntimeClass(DecompileAllPopup.class);
+		var tracker = new DecompileAllPopup.ProgressTracker(List.of(small, large));
+
+		assertTrue(tracker.recordAndShouldUpdateUi(small));
+		double afterSmall = tracker.barProgress();
+		assertTrue(afterSmall > 0.0 && afterSmall < 0.25, "Small class should not jump progress bar: " + afterSmall);
+
+		assertTrue(tracker.recordAndShouldUpdateUi(large));
+		assertEquals(0.98, tracker.barProgress(), 1e-6);
+		assertEquals(2, tracker.processed());
+	}
+
 	private static String readEntry(ZipFile zip, String name) throws IOException {
 		try (var input = zip.getInputStream(zip.getEntry(name))) {
 			return new String(input.readAllBytes(), StandardCharsets.UTF_8);
