@@ -51,9 +51,12 @@ import software.coley.recaf.workspace.model.resource.WorkspaceResource;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -132,6 +135,13 @@ public class CallResultInliningTransformer implements JvmClassTransformer {
 		evaluator.setAllowUnsupportedUnreachableInstructions(context.getParameters().getBoolean(KEY_ALLOW_UNREACHABLE_UNSUPPORTED, false));
 		evaluator.setClassNodeProvider(context::resolveClassNode);
 		evaluator.registerClassNodeOverride(node);
+		Map<String, software.coley.recaf.util.analysis.eval.FieldCache> clinitStaticSnapshot = new HashMap<>();
+		if (evaluateClassInitializers) {
+			evaluator.setCacheClassInitializers(true);
+			evaluator.setClassInitializedListener(initializedClass ->
+					clinitStaticSnapshot.put(initializedClass,
+							fieldCacheManager.getStaticFieldCache(initializedClass).copy(CallResultInliningTransformer::copyArray)));
+		}
 		evaluator.addListener(new EvaluationListener() {
 			@Override
 			public void onInstruction(@Nullable ClassNode classNode, @Nullable MethodNode methodNode,
@@ -151,15 +161,20 @@ public class CallResultInliningTransformer implements JvmClassTransformer {
 			}
 		});
 		Runnable resetEvaluation = () -> {
-			fieldCacheManager.reset();
+			if (evaluateClassInitializers)
+				fieldCacheManager.restoreStaticFields(clinitStaticSnapshot, CallResultInliningTransformer::copyArray);
+			else
+				fieldCacheManager.reset();
 			localAllocations.clear();
 			lastWrittenInstance[0] = null;
 			hasSideEffect[0] = false;
 		};
+		record StaticCallKey(String owner, String name, String desc, List<ReValue> args) {}
+		Map<StaticCallKey, Optional<ReValue>> staticCallCache = new HashMap<>();
 		for (MethodNode method : node.methods) {
-			// Skip if abstract.
+			// Skip if abstract or has no candidate workspace method calls.
 			InsnList instructions = method.instructions;
-			if (instructions == null)
+			if (instructions == null || !hasCandidateCall(context, method))
 				continue;
 
 			Frame<ReValue>[] frames;
@@ -233,20 +248,38 @@ public class CallResultInliningTransformer implements JvmClassTransformer {
 					if (!evaluator.canEvaluate(targetMethod))
 						continue;
 
-					// Array values are mutable, so we need to copy them before evaluation
-					// to prevent the evaluator from mutating the original values.
-					List<ReValue> evalArgs = prepareArguments(arguments);
+					// Check static call memoization cache for known immutable arguments.
+					StaticCallKey cacheKey = (opcode == Opcodes.INVOKESTATIC && isCacheableStaticArgs(arguments))
+							? new StaticCallKey(target.classNode().name, targetMethod.name, targetMethod.desc, List.copyOf(arguments))
+							: null;
+					ReValue yieldVal = null;
+					if (cacheKey != null && staticCallCache.containsKey(cacheKey)) {
+						Optional<ReValue> cached = staticCallCache.get(cacheKey);
+						if (cached.isEmpty())
+							continue;
+						yieldVal = cached.get();
+					} else {
+						// Array values are mutable, so we need to copy them before evaluation
+						// to prevent the evaluator from mutating the original values.
+						List<ReValue> evalArgs = prepareArguments(arguments);
 
-					// Reset per-evaluation state to prevent state pollution.
-					resetEvaluation.run();
+						// Reset per-evaluation state to prevent state pollution.
+						resetEvaluation.run();
 
-					// Seed the call stack so trace-dependent operations can be evaluated at depth [1].
-					evaluator.setCallStackSeed(List.of(new ClassMethodPair(node, method)));
+						// Seed the call stack so trace-dependent operations can be evaluated at depth [1].
+						evaluator.setCallStackSeed(List.of(new ClassMethodPair(node, method)));
 
-					// Attempt evaluation. If it yields a side-effect-free constant, replace the call with the result.
-					EvaluationResult result = evaluator.evaluate(target.classNode(), targetMethod, receiver, evalArgs);
-					if (!hasSideEffect[0] && result instanceof EvaluationYieldResult(ReValue retVal)) {
-						AbstractInsnNode replacement = OpaqueConstantFoldingTransformer.toInsn(retVal);
+						// Attempt evaluation. If it yields a side-effect-free constant, replace the call with the result.
+						EvaluationResult result = evaluator.evaluate(target.classNode(), targetMethod, receiver, evalArgs);
+						if (!hasSideEffect[0] && result instanceof EvaluationYieldResult(ReValue retVal))
+							yieldVal = retVal;
+						if (cacheKey != null) {
+							boolean cacheableResult = yieldVal != null && OpaqueConstantFoldingTransformer.toInsn(yieldVal) != null;
+							staticCallCache.put(cacheKey, cacheableResult ? Optional.of(yieldVal) : Optional.empty());
+						}
+					}
+					if (yieldVal != null) {
+						AbstractInsnNode replacement = OpaqueConstantFoldingTransformer.toInsn(yieldVal);
 						if (replacement != null) {
 							for (int arg = arguments.size() - 1; arg >= 0; arg--) {
 								ReValue argValue = arguments.get(arg);
@@ -379,6 +412,28 @@ public class CallResultInliningTransformer implements JvmClassTransformer {
 	@Override
 	public Set<Class<? extends ClassTransformer>> recommendedPredecessors() {
 		return Set.of(AlgebraicOpaquePredicateTransformer.class, StaticValueInliningTransformer.class);
+	}
+
+	private static boolean hasCandidateCall(@Nonnull JvmTransformerContext context, @Nonnull MethodNode method) {
+		for (AbstractInsnNode insn : method.instructions) {
+			int op = insn.getOpcode();
+			if ((op == Opcodes.INVOKESTATIC || op == Opcodes.INVOKESPECIAL || op == Opcodes.INVOKEVIRTUAL)
+					&& insn instanceof MethodInsnNode min) {
+				if (op != Opcodes.INVOKESTATIC && "<init>".equals(min.name))
+					continue;
+				if (context.resolveMethod(min) != null)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean isCacheableStaticArgs(@Nonnull List<ReValue> arguments) {
+		for (ReValue arg : arguments) {
+			if (!arg.hasKnownValue() || arg instanceof ArrayValue)
+				return false;
+		}
+		return true;
 	}
 
 	@Nonnull

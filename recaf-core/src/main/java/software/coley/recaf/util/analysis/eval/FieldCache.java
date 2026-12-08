@@ -71,6 +71,14 @@ public class FieldCache {
 	}
 
 	@Nonnull
+	public FieldCache copy(@Nonnull java.util.function.UnaryOperator<ReValue> valueCopier) {
+		FieldCache copy = new FieldCache();
+		for (Map.Entry<String, ReValue> entry : fields.entrySet())
+			copy.fields.put(entry.getKey(), valueCopier.apply(entry.getValue()));
+		return copy;
+	}
+
+	@Nonnull
 	private static String getKey(@Nonnull String owner, @Nonnull String name, @Nonnull String desc) {
 		// Key includes the owner to address potential name shadowing.
 		return owner + "." + name + "." + desc;

@@ -90,6 +90,11 @@ public class Evaluator {
 	private boolean allowUnsupportedUnreachableInstructions;
 	@Nullable
 	private Function<String, ClassNode> classNodeProvider;
+	private boolean cacheClassInitializers;
+	private final Set<String> cachedInitializedClasses = ConcurrentHashMap.newKeySet();
+	private final Map<String, EvaluationResult> cachedFailedClassInitializers = new ConcurrentHashMap<>();
+	@Nullable
+	private java.util.function.Consumer<String> classInitializedListener;
 
 	/**
 	 * @param workspace
@@ -174,6 +179,26 @@ public class Evaluator {
 	 */
 	public void setClassNodeProvider(@Nullable Function<String, ClassNode> classNodeProvider) {
 		this.classNodeProvider = classNodeProvider;
+	}
+
+	/**
+	 * Enables or disables caching of class initializer ({@code <clinit>}) completion/failure across evaluations.
+	 *
+	 * @param cacheClassInitializers
+	 * 		{@code true} to reuse class initializer completion and failure state across calls.
+	 */
+	public void setCacheClassInitializers(boolean cacheClassInitializers) {
+		this.cacheClassInitializers = cacheClassInitializers;
+	}
+
+	/**
+	 * Registers a listener invoked when a class completes static initialization.
+	 *
+	 * @param listener
+	 * 		Listener receiving the internal name of the initialized class, or {@code null}.
+	 */
+	public void setClassInitializedListener(@Nullable java.util.function.Consumer<String> listener) {
+		this.classInitializedListener = listener;
 	}
 
 	/**
@@ -652,13 +677,16 @@ public class Evaluator {
 		if (!evaluateClassInitializers || (context.getClassNodeOverrides().get(className) == null && workspace.findClass(evaluateInternals, className) == null))
 			return null;
 
-		// Skip if the class has already been initialized in this evaluation.
-		if (context.getInitializedClasses().contains(className))
+		// Skip if the class has already been initialized in this evaluation (or cached across evaluations).
+		if (context.getInitializedClasses().contains(className)
+				|| (cacheClassInitializers && cachedInitializedClasses.contains(className)))
 			return null;
 
 		// An initializer that previously failed isn't going to magically work the next time around.
 		// Skip if we already tried and saw a failure, and return the same failure result.
 		EvaluationResult failed = context.getFailedClassInitializers().get(className);
+		if (failed == null && cacheClassInitializers)
+			failed = cachedFailedClassInitializers.get(className);
 		if (failed != null)
 			return failed;
 
@@ -695,6 +723,10 @@ public class Evaluator {
 			// Classes without executable static initialization are complete after default seeding.
 			if (clinit == null) {
 				context.getInitializedClasses().add(className);
+				if (cacheClassInitializers)
+					cachedInitializedClasses.add(className);
+				if (classInitializedListener != null)
+					classInitializedListener.accept(className);
 				return null;
 			}
 
@@ -707,9 +739,15 @@ public class Evaluator {
 			}
 			if (result instanceof EvaluationYieldResult) {
 				context.getInitializedClasses().add(className);
+				if (cacheClassInitializers)
+					cachedInitializedClasses.add(className);
+				if (classInitializedListener != null)
+					classInitializedListener.accept(className);
 				return null;
 			}
 			context.getFailedClassInitializers().put(className, result);
+			if (cacheClassInitializers)
+				cachedFailedClassInitializers.put(className, result);
 			return result;
 		} finally {
 			context.getInitializingClasses().remove(className);

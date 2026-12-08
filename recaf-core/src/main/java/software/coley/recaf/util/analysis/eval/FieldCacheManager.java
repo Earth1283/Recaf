@@ -29,6 +29,38 @@ public class FieldCacheManager {
 	}
 
 	/**
+	 * Snapshot all current static field caches.
+	 *
+	 * @param valueCopier
+	 * 		Mapper to copy mutable values such as arrays.
+	 *
+	 * @return Snapshot map of class names to copied static field caches.
+	 */
+	@Nonnull
+	public Map<String, FieldCache> snapshotStaticFields(@Nonnull java.util.function.UnaryOperator<ReValue> valueCopier) {
+		Map<String, FieldCache> snapshot = new HashMap<>(staticFields.size());
+		for (Map.Entry<String, FieldCache> entry : staticFields.entrySet())
+			snapshot.put(entry.getKey(), entry.getValue().copy(valueCopier));
+		return snapshot;
+	}
+
+	/**
+	 * Restore static field caches from a snapshot and clear instance field caches.
+	 *
+	 * @param snapshot
+	 * 		Snapshot map to restore from.
+	 * @param valueCopier
+	 * 		Mapper to copy mutable values such as arrays.
+	 */
+	public void restoreStaticFields(@Nonnull Map<String, FieldCache> snapshot,
+	                                @Nonnull java.util.function.UnaryOperator<ReValue> valueCopier) {
+		instanceFields.clear();
+		staticFields.clear();
+		for (Map.Entry<String, FieldCache> entry : snapshot.entrySet())
+			staticFields.put(entry.getKey(), entry.getValue().copy(valueCopier));
+	}
+
+	/**
 	 * Get the static field cache for a given class.
 	 *
 	 * @param className

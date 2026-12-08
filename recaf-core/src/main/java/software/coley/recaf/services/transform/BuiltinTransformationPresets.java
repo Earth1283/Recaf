@@ -11,6 +11,7 @@ import software.coley.recaf.services.deobfuscation.transform.generic.OpaqueConst
 import software.coley.recaf.services.deobfuscation.transform.generic.OpaquePredicateFoldingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.DeadCodeRemovingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.GotoInliningTransformer;
+import software.coley.recaf.services.deobfuscation.transform.generic.IllegalNameMappingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.LiteralArrayStringTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.LiteralStackSimplificationTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.MethodUsageCollectionTransformer;
@@ -35,7 +36,9 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(StaticValueInliningTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(InvokeDynamicInliningTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(CallResultInliningTransformer.class.getName(), Map.of()),
-			new TransformationPreset.TransformerPreset(BitwiseFoldingTransformer.class.getName(), Map.of()),
+			new TransformationPreset.TransformerPreset(BitwiseFoldingTransformer.class.getName(), Map.of(
+					BitwiseFoldingTransformer.KEY_CONSTANT_FOLDING, true,
+					OpaqueConstantFoldingTransformer.KEY_INLINE_STRING_CTORS, true)),
 			new TransformationPreset.TransformerPreset(DispatcherInliningTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(OpaquePredicateFoldingTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(EmptyControlFlowRemovingTransformer.class.getName(), Map.of()),
@@ -73,7 +76,9 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(CallResultInliningTransformer.class.getName(), Map.of(
 					CallResultInliningTransformer.KEY_ALLOW_UNREACHABLE_UNSUPPORTED, true,
 					CallResultInliningTransformer.KEY_EVALUATE_CLASS_INITIALIZERS, true)),
-			new TransformationPreset.TransformerPreset(BitwiseFoldingTransformer.class.getName(), Map.of()),
+			new TransformationPreset.TransformerPreset(BitwiseFoldingTransformer.class.getName(), Map.of(
+					BitwiseFoldingTransformer.KEY_CONSTANT_FOLDING, true,
+					OpaqueConstantFoldingTransformer.KEY_INLINE_STRING_CTORS, true)),
 			new TransformationPreset.TransformerPreset(DispatcherInliningTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(OpaquePredicateFoldingTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(EmptyControlFlowRemovingTransformer.class.getName(), Map.of()),
@@ -82,7 +87,8 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(VariableFoldingTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(LiteralArrayStringTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(MethodUsageCollectionTransformer.class.getName(), Map.of()),
-			new TransformationPreset.TransformerPreset(DeadPrivateMethodRemovingTransformer.class.getName(), Map.of())),
+			new TransformationPreset.TransformerPreset(DeadPrivateMethodRemovingTransformer.class.getName(), Map.of()),
+			new TransformationPreset.TransformerPreset(IllegalNameMappingTransformer.class.getName(), Map.of())),
 			6, true, TransformationPreset.ScopeMode.NONE, List.of());
 
 	/**
@@ -95,7 +101,9 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(LiteralStackSimplificationTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(StaticValueCollectionTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(StaticValueInliningTransformer.class.getName(), Map.of()),
-			new TransformationPreset.TransformerPreset(BitwiseFoldingTransformer.class.getName(), Map.of()),
+			new TransformationPreset.TransformerPreset(BitwiseFoldingTransformer.class.getName(), Map.of(
+					BitwiseFoldingTransformer.KEY_CONSTANT_FOLDING, true,
+					OpaqueConstantFoldingTransformer.KEY_INLINE_STRING_CTORS, true)),
 			new TransformationPreset.TransformerPreset(VariableFoldingTransformer.class.getName(), Map.of())),
 			5, false, TransformationPreset.ScopeMode.NONE, List.of());
 
