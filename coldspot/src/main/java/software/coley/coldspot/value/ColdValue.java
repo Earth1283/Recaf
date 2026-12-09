@@ -1,0 +1,210 @@
+package software.coley.coldspot.value;
+
+import jakarta.annotation.Nonnull;
+import jakarta.annotation.Nullable;
+
+import java.util.Objects;
+
+/**
+ * Abstract/concrete value lattice for ColdSpot execution.
+ */
+public sealed interface ColdValue permits
+		ColdValue.ConcreteInt,
+		ColdValue.ConcreteLong,
+		ColdValue.ConcreteFloat,
+		ColdValue.ConcreteDouble,
+		ColdValue.NullRef,
+		ColdValue.ObjectRef,
+		ColdValue.UnknownValue {
+
+	/**
+	 * @return Computational kind of this value.
+	 */
+	@Nonnull
+	ValueKind kind();
+
+	/**
+	 * @return Provenance DAG of this value.
+	 */
+	@Nonnull
+	Provenance provenance();
+
+	/**
+	 * @return {@code true} if this value represents a known concrete constant or object reference.
+	 */
+	default boolean isConcrete() {
+		return !(this instanceof UnknownValue);
+	}
+
+	/**
+	 * Returns a copy of this value with updated provenance.
+	 *
+	 * @param provenance
+	 * 		New provenance.
+	 *
+	 * @return Copy with the given provenance.
+	 */
+	@Nonnull
+	ColdValue withProvenance(@Nonnull Provenance provenance);
+
+	/**
+	 * Lattice join of two values of the same computational kind.
+	 * Identical concrete values remain concrete with merged provenance;
+	 * differing values widen to {@link UnknownValue} with merged provenance.
+	 *
+	 * @param a
+	 * 		First value.
+	 * @param b
+	 * 		Second value.
+	 *
+	 * @return Joined lattice value.
+	 */
+	@Nonnull
+	static ColdValue join(@Nonnull ColdValue a, @Nonnull ColdValue b) {
+		Provenance merged = Provenance.merge(a.provenance(), b.provenance());
+		if (a.kind() != b.kind()) {
+			return new UnknownValue(a.kind(), null, merged);
+		}
+		if (a instanceof ConcreteInt ia && b instanceof ConcreteInt ib && ia.value() == ib.value()) {
+			return new ConcreteInt(ia.value(), merged);
+		}
+		if (a instanceof ConcreteLong la && b instanceof ConcreteLong lb && la.value() == lb.value()) {
+			return new ConcreteLong(la.value(), merged);
+		}
+		if (a instanceof ConcreteFloat fa && b instanceof ConcreteFloat fb
+				&& Float.floatToRawIntBits(fa.value()) == Float.floatToRawIntBits(fb.value())) {
+			return new ConcreteFloat(fa.value(), merged);
+		}
+		if (a instanceof ConcreteDouble da && b instanceof ConcreteDouble db
+				&& Double.doubleToRawLongBits(da.value()) == Double.doubleToRawLongBits(db.value())) {
+			return new ConcreteDouble(da.value(), merged);
+		}
+		if (a instanceof NullRef && b instanceof NullRef) {
+			return new NullRef(merged);
+		}
+		if (a instanceof ObjectRef oa && b instanceof ObjectRef ob && oa.heapId() == ob.heapId()) {
+			return new ObjectRef(oa.heapId(), oa.internalType(), merged);
+		}
+		String commonType = null;
+		if (a instanceof ObjectRef oa && b instanceof ObjectRef ob && Objects.equals(oa.internalType(), ob.internalType())) {
+			commonType = oa.internalType();
+		} else if (a instanceof UnknownValue ua && b instanceof UnknownValue ub
+				&& Objects.equals(ua.knownType(), ub.knownType())) {
+			commonType = ua.knownType();
+		}
+		return new UnknownValue(a.kind(), commonType, merged);
+	}
+
+	/**
+	 * Concrete 32-bit integer (also represents {@code boolean}, {@code byte}, {@code char}, {@code short}).
+	 */
+	record ConcreteInt(int value, @Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ValueKind kind() {
+			return ValueKind.INT;
+		}
+
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new ConcreteInt(value, provenance);
+		}
+	}
+
+	/**
+	 * Concrete 64-bit integer.
+	 */
+	record ConcreteLong(long value, @Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ValueKind kind() {
+			return ValueKind.LONG;
+		}
+
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new ConcreteLong(value, provenance);
+		}
+	}
+
+	/**
+	 * Concrete 32-bit IEEE 754 float.
+	 */
+	record ConcreteFloat(float value, @Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ValueKind kind() {
+			return ValueKind.FLOAT;
+		}
+
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new ConcreteFloat(value, provenance);
+		}
+	}
+
+	/**
+	 * Concrete 64-bit IEEE 754 double.
+	 */
+	record ConcreteDouble(double value, @Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ValueKind kind() {
+			return ValueKind.DOUBLE;
+		}
+
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new ConcreteDouble(value, provenance);
+		}
+	}
+
+	/**
+	 * Concrete {@code null} reference.
+	 */
+	record NullRef(@Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ValueKind kind() {
+			return ValueKind.REFERENCE;
+		}
+
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new NullRef(provenance);
+		}
+	}
+
+	/**
+	 * Reference to an object allocated on {@code ColdHeap}.
+	 */
+	record ObjectRef(int heapId, @Nonnull String internalType, @Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ValueKind kind() {
+			return ValueKind.REFERENCE;
+		}
+
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new ObjectRef(heapId, internalType, provenance);
+		}
+	}
+
+	/**
+	 * Top/unknown value in the abstract lattice.
+	 */
+	record UnknownValue(@Nonnull ValueKind kind, @Nullable String knownType, @Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new UnknownValue(kind, knownType, provenance);
+		}
+	}
+}
