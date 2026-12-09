@@ -25,14 +25,18 @@ final class Frame {
 	final ColdValue[] locals;
 	final List<ColdValue> stack;
 	final Map<LabelNode, Integer> labelIndices;
+	final int heapWaterMark;
+	boolean hasSideEffects;
 	int pc;
 
-	Frame(@Nonnull ClassNode owner, @Nonnull MethodNode method, @Nonnull ColdValue[] locals) {
+	Frame(@Nonnull ClassNode owner, @Nonnull MethodNode method, @Nonnull ColdValue[] locals, int heapWaterMark) {
 		this.owner = owner;
 		this.method = method;
 		this.locals = locals;
 		this.stack = new ArrayList<>(Math.max(4, method.maxStack));
 		this.labelIndices = buildLabelIndex(method);
+		this.heapWaterMark = heapWaterMark;
+		this.hasSideEffects = false;
 		this.pc = 0;
 	}
 
@@ -42,6 +46,8 @@ final class Frame {
 			@Nonnull ColdValue[] locals,
 			@Nonnull List<ColdValue> stack,
 			@Nonnull Map<LabelNode, Integer> labelIndices,
+			int heapWaterMark,
+			boolean hasSideEffects,
 			int pc
 	) {
 		this.owner = owner;
@@ -49,6 +55,8 @@ final class Frame {
 		this.locals = locals;
 		this.stack = stack;
 		this.labelIndices = labelIndices;
+		this.heapWaterMark = heapWaterMark;
+		this.hasSideEffects = hasSideEffects;
 		this.pc = pc;
 	}
 
@@ -60,6 +68,8 @@ final class Frame {
 				Arrays.copyOf(locals, locals.length),
 				new ArrayList<>(stack),
 				labelIndices,
+				heapWaterMark,
+				hasSideEffects,
 				pc
 		);
 	}

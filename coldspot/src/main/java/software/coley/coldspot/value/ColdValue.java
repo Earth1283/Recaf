@@ -13,6 +13,8 @@ public sealed interface ColdValue permits
 		ColdValue.ConcreteLong,
 		ColdValue.ConcreteFloat,
 		ColdValue.ConcreteDouble,
+		ColdValue.AbstractInt,
+		ColdValue.AbstractLong,
 		ColdValue.NullRef,
 		ColdValue.ObjectRef,
 		ColdValue.UnknownValue {
@@ -48,9 +50,39 @@ public sealed interface ColdValue permits
 	ColdValue withProvenance(@Nonnull Provenance provenance);
 
 	/**
+	 * Constructs the tightest {@link ColdValue} for an {@link IntDomain}.
+	 */
+	@Nonnull
+	static ColdValue ofIntDomain(@Nonnull IntDomain domain, @Nonnull Provenance provenance) {
+		Integer cst = domain.asConstant();
+		if (cst != null) {
+			return new ConcreteInt(cst, provenance);
+		}
+		if (domain.equals(IntDomain.TOP)) {
+			return new UnknownValue(ValueKind.INT, null, provenance);
+		}
+		return new AbstractInt(domain, provenance);
+	}
+
+	/**
+	 * Constructs the tightest {@link ColdValue} for a {@link LongDomain}.
+	 */
+	@Nonnull
+	static ColdValue ofLongDomain(@Nonnull LongDomain domain, @Nonnull Provenance provenance) {
+		Long cst = domain.asConstant();
+		if (cst != null) {
+			return new ConcreteLong(cst, provenance);
+		}
+		if (domain.equals(LongDomain.TOP)) {
+			return new UnknownValue(ValueKind.LONG, null, provenance);
+		}
+		return new AbstractLong(domain, provenance);
+	}
+
+	/**
 	 * Lattice join of two values of the same computational kind.
 	 * Identical concrete values remain concrete with merged provenance;
-	 * differing values widen to {@link UnknownValue} with merged provenance.
+	 * differing values widen to {@link AbstractInt}/{@link AbstractLong} or {@link UnknownValue} with merged provenance.
 	 *
 	 * @param a
 	 * 		First value.
@@ -65,11 +97,11 @@ public sealed interface ColdValue permits
 		if (a.kind() != b.kind()) {
 			return new UnknownValue(a.kind(), null, merged);
 		}
-		if (a instanceof ConcreteInt ia && b instanceof ConcreteInt ib && ia.value() == ib.value()) {
-			return new ConcreteInt(ia.value(), merged);
+		if (a.kind() == ValueKind.INT) {
+			return ofIntDomain(IntDomain.fromValue(a).join(IntDomain.fromValue(b)), merged);
 		}
-		if (a instanceof ConcreteLong la && b instanceof ConcreteLong lb && la.value() == lb.value()) {
-			return new ConcreteLong(la.value(), merged);
+		if (a.kind() == ValueKind.LONG) {
+			return ofLongDomain(LongDomain.fromValue(a).join(LongDomain.fromValue(b)), merged);
 		}
 		if (a instanceof ConcreteFloat fa && b instanceof ConcreteFloat fb
 				&& Float.floatToRawIntBits(fa.value()) == Float.floatToRawIntBits(fb.value())) {
@@ -194,6 +226,50 @@ public sealed interface ColdValue permits
 		@Override
 		public ColdValue withProvenance(@Nonnull Provenance provenance) {
 			return new ObjectRef(heapId, internalType, provenance);
+		}
+	}
+
+	/**
+	 * Abstract 32-bit integer tracked with known bits and signed range.
+	 */
+	record AbstractInt(@Nonnull IntDomain domain, @Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ValueKind kind() {
+			return ValueKind.INT;
+		}
+
+		@Override
+		public boolean isConcrete() {
+			return false;
+		}
+
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new AbstractInt(domain, provenance);
+		}
+	}
+
+	/**
+	 * Abstract 64-bit integer tracked with known bits and signed range.
+	 */
+	record AbstractLong(@Nonnull LongDomain domain, @Nonnull Provenance provenance) implements ColdValue {
+		@Nonnull
+		@Override
+		public ValueKind kind() {
+			return ValueKind.LONG;
+		}
+
+		@Override
+		public boolean isConcrete() {
+			return false;
+		}
+
+		@Nonnull
+		@Override
+		public ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new AbstractLong(domain, provenance);
 		}
 	}
 

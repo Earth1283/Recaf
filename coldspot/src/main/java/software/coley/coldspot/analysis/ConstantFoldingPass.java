@@ -52,6 +52,9 @@ public final class ConstantFoldingPass {
 			}
 			MethodInsnNode mi = (MethodInsnNode) insn;
 			InstructionSite site = new InstructionSite(owner.name, method.name, method.desc, i);
+			if (!result.isPureCall(site)) {
+				continue;
+			}
 			ColdValue produced = result.producedValues().get(site);
 			if (produced == null) {
 				continue;

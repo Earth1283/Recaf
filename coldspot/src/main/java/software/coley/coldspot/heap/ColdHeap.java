@@ -112,6 +112,14 @@ public final class ColdHeap {
 	}
 
 	/**
+	 * @return Current next-allocation id watermark; objects with {@code id < watermark}
+	 * were allocated before the current frame began.
+	 */
+	public int currentAllocationMark() {
+		return nextId;
+	}
+
+	/**
 	 * @return Deep copy of this heap for exploring forked branches.
 	 */
 	@Nonnull

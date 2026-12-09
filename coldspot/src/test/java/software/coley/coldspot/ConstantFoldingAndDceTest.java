@@ -13,6 +13,7 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.util.CheckClassAdapter;
 import software.coley.coldspot.analysis.ConstantFoldingPass;
 import software.coley.coldspot.analysis.DeadBranchEliminationPass;
+import software.coley.coldspot.analysis.StackCleanupPass;
 import software.coley.coldspot.heap.HeapObject;
 import software.coley.coldspot.value.ColdValue;
 import software.coley.coldspot.vm.ColdSpotVm;
@@ -50,15 +51,28 @@ class ConstantFoldingAndDceTest {
 
 	static class OpaquePredicateFixture {
 		private static int opaqueZero(int x) {
-			// Always zero regardless of x
-			return (x & 0) + (x * 0);
+			// Always even -> & 1 == 0 (proven via IntDomain)
+			return (x * 2) & 1;
 		}
 
 		static String chooseBranch(int input) {
-			if (opaqueZero(input) != 0) {
+			if (opaqueZero(input) != 0 || (input | 1) == 0) {
 				return "DEAD_BRANCH_SECRET";
 			}
 			return "LIVE_BRANCH_RESULT";
+		}
+	}
+
+	static class ImpureCallFixture {
+		static int counter = 0;
+
+		private static int bumpAndReturn42() {
+			counter++;
+			return 42;
+		}
+
+		static int caller() {
+			return bumpAndReturn42();
 		}
 	}
 
@@ -76,9 +90,15 @@ class ConstantFoldingAndDceTest {
 		int folded = new ConstantFoldingPass().fold(cn, getSecret, result);
 		assertThat(folded).isEqualTo(1);
 
-		// Verify INVOKESTATIC decrypt is gone and LDC "cold" is present
+		int cleaned = new StackCleanupPass().cleanup(getSecret);
+		assertThat(cleaned).isGreaterThan(0);
+
+		// Verify INVOKESTATIC decrypt, POP, NEWARRAY, and CASTORE are all gone, leaving LDC "cold"
 		List<AbstractInsnNode> insns = toList(getSecret);
 		assertThat(insns).noneMatch(i -> i instanceof MethodInsnNode mi && mi.name.equals("decrypt"));
+		assertThat(insns).noneMatch(i -> i.getOpcode() == Opcodes.POP
+				|| i.getOpcode() == Opcodes.NEWARRAY
+				|| i.getOpcode() == Opcodes.CASTORE);
 		assertThat(insns).anyMatch(i -> i instanceof LdcInsnNode ldc && "cold".equals(ldc.cst));
 
 		// Verify rewritten bytecode is valid and re-evaluates to "cold"
@@ -106,6 +126,7 @@ class ConstantFoldingAndDceTest {
 
 		int changes = new DeadBranchEliminationPass().eliminate(cn, chooseBranch, result);
 		assertThat(changes).isGreaterThan(0);
+		new StackCleanupPass().cleanup(chooseBranch);
 
 		List<AbstractInsnNode> insns = toList(chooseBranch);
 		assertThat(insns).noneMatch(i -> i instanceof JumpInsnNode ji && ji.getOpcode() != Opcodes.GOTO);
@@ -123,6 +144,24 @@ class ConstantFoldingAndDceTest {
 		HeapObject obj = postResult.finalHeap().getObject(ref.heapId());
 		assertThat(obj).isInstanceOf(HeapObject.HeapString.class);
 		assertThat(((HeapObject.HeapString) obj).value()).isEqualTo("LIVE_BRANCH_RESULT");
+	}
+
+	@Test
+	void refusesToFoldImpureStaticCall() throws IOException {
+		MapClassResolver resolver = new MapClassResolver().addClass(ImpureCallFixture.class);
+		ClassNode cn = resolver.resolve(Type.getInternalName(ImpureCallFixture.class));
+		assertThat(cn).isNotNull();
+		MethodNode caller = findMethod(cn, "caller", "()I");
+
+		ColdSpotVm vm = new ColdSpotVm(resolver);
+		ExecutionResult result = vm.analyzeMethod(cn, caller);
+		assertThat(result.returnValue()).isInstanceOf(ColdValue.ConcreteInt.class);
+		assertThat(((ColdValue.ConcreteInt) result.returnValue()).value()).isEqualTo(42);
+		assertThat(result.impureCallSites()).isNotEmpty();
+
+		int folded = new ConstantFoldingPass().fold(cn, caller, result);
+		assertThat(folded).isZero();
+		assertThat(toList(caller)).anyMatch(i -> i instanceof MethodInsnNode mi && mi.name.equals("bumpAndReturn42"));
 	}
 
 	private static MethodNode findMethod(ClassNode cn, String name, String desc) {

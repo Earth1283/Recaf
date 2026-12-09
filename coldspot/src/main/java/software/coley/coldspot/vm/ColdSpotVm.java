@@ -29,6 +29,8 @@ import software.coley.coldspot.heap.FieldKey;
 import software.coley.coldspot.heap.HeapObject;
 import software.coley.coldspot.value.ColdValue;
 import software.coley.coldspot.value.InstructionSite;
+import software.coley.coldspot.value.IntDomain;
+import software.coley.coldspot.value.LongDomain;
 import software.coley.coldspot.value.Provenance;
 import software.coley.coldspot.value.ValueKind;
 
@@ -107,7 +109,7 @@ public final class ColdSpotVm {
 	) {
 		ExecContext ctx = new ExecContext();
 		ColdHeap initialHeap = new ColdHeap();
-		Frame rootFrame = createFrame(owner, method, args);
+		Frame rootFrame = createFrame(owner, method, args, initialHeap.currentAllocationMark());
 
 		Deque<Frame> initialStack = new ArrayDeque<>();
 		initialStack.push(rootFrame);
@@ -128,6 +130,7 @@ public final class ColdSpotVm {
 				ctx.producedValues,
 				ctx.branchOutcomes,
 				ctx.reachedSites,
+				ctx.impureCallSites,
 				ctx.truncatedByBudget,
 				ctx.stepsExecuted
 		);
@@ -217,9 +220,8 @@ public final class ColdSpotVm {
 					IincInsnNode iinc = (IincInsnNode) insn;
 					ColdValue cur = getLocal(frame, iinc.var, Opcodes.ILOAD);
 					Provenance p = Provenance.of(site, cur.provenance());
-					ColdValue next = cur instanceof ColdValue.ConcreteInt ci
-							? new ColdValue.ConcreteInt(ci.value() + iinc.incr, p)
-							: new ColdValue.UnknownValue(ValueKind.INT, null, p);
+					IntDomain nextDom = IntDomain.fromValue(cur).add(IntDomain.constant(iinc.incr));
+					ColdValue next = ColdValue.ofIntDomain(nextDom, p);
 					setLocal(frame, iinc.var, next);
 					ctx.recordProduced(site, next);
 					frame.pc++;
@@ -348,9 +350,7 @@ public final class ColdSpotVm {
 				case Opcodes.INEG -> {
 					ColdValue a = frame.pop();
 					Provenance p = Provenance.of(site, a.provenance());
-					ColdValue res = a instanceof ColdValue.ConcreteInt ci
-							? new ColdValue.ConcreteInt(-ci.value(), p)
-							: new ColdValue.UnknownValue(ValueKind.INT, null, p);
+					ColdValue res = ColdValue.ofIntDomain(IntDomain.fromValue(a).neg(), p);
 					pushProduced(frame, ctx, site, res);
 					frame.pc++;
 				}
@@ -364,9 +364,7 @@ public final class ColdSpotVm {
 				case Opcodes.LNEG -> {
 					ColdValue a = frame.pop();
 					Provenance p = Provenance.of(site, a.provenance());
-					ColdValue res = a instanceof ColdValue.ConcreteLong cl
-							? new ColdValue.ConcreteLong(-cl.value(), p)
-							: new ColdValue.UnknownValue(ValueKind.LONG, null, p);
+					ColdValue res = ColdValue.ofLongDomain(LongDomain.fromValue(a).neg(), p);
 					pushProduced(frame, ctx, site, res);
 					frame.pc++;
 				}
@@ -527,12 +525,18 @@ public final class ColdSpotVm {
 					ColdValue val = frame.pop();
 					ColdValue indexVal = frame.pop();
 					ColdValue arrVal = frame.pop();
-					if (arrVal instanceof ColdValue.ObjectRef ref
-							&& indexVal instanceof ColdValue.ConcreteInt idx
-							&& state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapArray arr
-							&& idx.value() >= 0 && idx.value() < arr.length()) {
-						Provenance p = Provenance.of(site, val.provenance(), indexVal.provenance());
-						arr.elements()[idx.value()] = val.withProvenance(p);
+					if (arrVal instanceof ColdValue.ObjectRef ref) {
+						if (ref.heapId() < frame.heapWaterMark) {
+							frame.hasSideEffects = true;
+						}
+						if (indexVal instanceof ColdValue.ConcreteInt idx
+								&& state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapArray arr
+								&& idx.value() >= 0 && idx.value() < arr.length()) {
+							Provenance p = Provenance.of(site, val.provenance(), indexVal.provenance());
+							arr.elements()[idx.value()] = val.withProvenance(p);
+						}
+					} else {
+						frame.hasSideEffects = true;
 					}
 					frame.pc++;
 				}
@@ -551,6 +555,7 @@ public final class ColdSpotVm {
 					if (maybeTriggerClinit(state, fi.owner)) {
 						continue;
 					}
+					frame.hasSideEffects = true;
 					ColdValue val = frame.pop();
 					state.heap.putStaticField(new FieldKey(fi.owner, fi.name, fi.desc),
 							val.withProvenance(Provenance.of(site, val.provenance())));
@@ -575,9 +580,15 @@ public final class ColdSpotVm {
 					FieldInsnNode fi = (FieldInsnNode) insn;
 					ColdValue val = frame.pop();
 					ColdValue obj = frame.pop();
-					if (obj instanceof ColdValue.ObjectRef ref
-							&& state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance inst) {
-						inst.putField(fi.name, fi.desc, val.withProvenance(Provenance.of(site, val.provenance())));
+					if (obj instanceof ColdValue.ObjectRef ref) {
+						if (ref.heapId() < frame.heapWaterMark) {
+							frame.hasSideEffects = true;
+						}
+						if (state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance inst) {
+							inst.putField(fi.name, fi.desc, val.withProvenance(Provenance.of(site, val.provenance())));
+						}
+					} else {
+						frame.hasSideEffects = true;
 					}
 					frame.pc++;
 				}
@@ -635,12 +646,17 @@ public final class ColdSpotVm {
 				case Opcodes.IRETURN, Opcodes.LRETURN, Opcodes.FRETURN, Opcodes.DRETURN, Opcodes.ARETURN -> {
 					ColdValue ret = frame.pop();
 					ColdValue withSite = ret.withProvenance(Provenance.of(site, ret.provenance()));
+					boolean calleeHadSideEffects = frame.hasSideEffects;
 					state.callStack.pop();
 					if (state.callStack.isEmpty()) {
 						ctx.joinReturn(withSite);
 					} else {
 						Frame caller = state.callStack.peek();
 						InstructionSite callerSite = caller.currentSite();
+						if (calleeHadSideEffects) {
+							caller.hasSideEffects = true;
+							ctx.impureCallSites.add(callerSite);
+						}
 						ColdValue callerVal = withSite.withProvenance(Provenance.of(callerSite, withSite.provenance()));
 						pushProduced(caller, ctx, callerSite, callerVal);
 						caller.pc++;
@@ -648,14 +664,25 @@ public final class ColdSpotVm {
 				}
 				case Opcodes.RETURN -> {
 					boolean wasImplicitClinit = state.implicitClinitFrames.remove(frame);
+					boolean calleeHadSideEffects = frame.hasSideEffects;
 					state.callStack.pop();
 					if (!state.callStack.isEmpty() && !wasImplicitClinit) {
-						state.callStack.peek().pc++;
+						Frame caller = state.callStack.peek();
+						if (calleeHadSideEffects) {
+							caller.hasSideEffects = true;
+							ctx.impureCallSites.add(caller.currentSite());
+						}
+						caller.pc++;
 					}
 				}
 				case Opcodes.ATHROW -> {
 					ColdValue ex = frame.pop();
 					if (!dispatchException(frame, ex)) {
+						state.callStack.pop();
+						for (Frame remaining : state.callStack) {
+							remaining.hasSideEffects = true;
+							ctx.impureCallSites.add(remaining.currentSite());
+						}
 						return;
 					}
 				}
@@ -700,8 +727,12 @@ public final class ColdSpotVm {
 		Provenance callProv = Provenance.of(site, deps);
 
 		Optional<JdkShims.ShimResult> shim = JdkShims.tryInvoke(
-				mi.owner, mi.name, mi.desc, receiver, args, state.heap, site, callProv);
+				mi.owner, mi.name, mi.desc, receiver, args, state.heap, frame.heapWaterMark, site, callProv);
 		if (shim.isPresent()) {
+			if (shim.get().mutatedExternalHeap()) {
+				frame.hasSideEffects = true;
+				ctx.impureCallSites.add(site);
+			}
 			ColdValue ret = shim.get().value();
 			if (ret != null) {
 				pushProduced(frame, ctx, site, ret);
@@ -723,16 +754,22 @@ public final class ColdSpotVm {
 		if (resolved != null && resolved.method.instructions.size() > 0) {
 			if (state.callStack.size() >= config.maxCallDepth()) {
 				ctx.truncatedByBudget = true;
+				frame.hasSideEffects = true;
+				ctx.impureCallSites.add(site);
 			} else {
 				List<ColdValue> calleeArgs = new ArrayList<>(args.size() + 1);
 				if (receiver != null) {
 					calleeArgs.add(receiver);
 				}
 				calleeArgs.addAll(args);
-				Frame callee = createFrame(resolved.owner, resolved.method, calleeArgs);
+				Frame callee = createFrame(resolved.owner, resolved.method, calleeArgs, state.heap.currentAllocationMark());
 				state.callStack.push(callee);
 				return;
 			}
+		} else {
+			// External or unresolvable call: conservatively treat as impure
+			frame.hasSideEffects = true;
+			ctx.impureCallSites.add(site);
 		}
 
 		// External or unresolvable call: push UnknownValue of return type
@@ -760,7 +797,7 @@ public final class ColdSpotVm {
 		if (state.callStack.size() >= config.maxCallDepth()) {
 			return false;
 		}
-		Frame clinitFrame = createFrame(ownerNode, clinit, List.of());
+		Frame clinitFrame = createFrame(ownerNode, clinit, List.of(), state.heap.currentAllocationMark());
 		state.implicitClinitFrames.add(clinitFrame);
 		state.callStack.push(clinitFrame);
 		return true;
@@ -872,7 +909,12 @@ public final class ColdSpotVm {
 	}
 
 	@Nonnull
-	private static Frame createFrame(@Nonnull ClassNode owner, @Nonnull MethodNode method, @Nonnull List<ColdValue> args) {
+	private static Frame createFrame(
+			@Nonnull ClassNode owner,
+			@Nonnull MethodNode method,
+			@Nonnull List<ColdValue> args,
+			int heapWaterMark
+	) {
 		int needed = 0;
 		for (ColdValue arg : args) {
 			needed += arg.kind().category();
@@ -883,7 +925,7 @@ public final class ColdSpotVm {
 			locals[slot] = arg;
 			slot += arg.kind().category();
 		}
-		return new Frame(owner, method, locals);
+		return new Frame(owner, method, locals, heapWaterMark);
 	}
 
 	private static void pushProduced(
@@ -954,9 +996,11 @@ public final class ColdSpotVm {
 	@Nonnull
 	private static ColdValue evalIntBinary(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, @Nonnull InstructionSite site) {
 		Provenance p = Provenance.of(site, a.provenance(), b.provenance());
-		if (a instanceof ColdValue.ConcreteInt ia && b instanceof ColdValue.ConcreteInt ib) {
-			int x = ia.value();
-			int y = ib.value();
+		IntDomain da = IntDomain.fromValue(a);
+		IntDomain db = IntDomain.fromValue(b);
+		if (da.isConstant() && db.isConstant()) {
+			int x = da.min();
+			int y = db.min();
 			return switch (opcode) {
 				case Opcodes.IADD -> new ColdValue.ConcreteInt(x + y, p);
 				case Opcodes.ISUB -> new ColdValue.ConcreteInt(x - y, p);
@@ -976,23 +1020,30 @@ public final class ColdSpotVm {
 				default -> new ColdValue.UnknownValue(ValueKind.INT, null, p);
 			};
 		}
-		if (opcode == Opcodes.IMUL || opcode == Opcodes.IAND) {
-			if ((a instanceof ColdValue.ConcreteInt ia && ia.value() == 0)
-					|| (b instanceof ColdValue.ConcreteInt ib && ib.value() == 0)) {
-				return new ColdValue.ConcreteInt(0, p);
-			}
-		}
-		return new ColdValue.UnknownValue(ValueKind.INT, null, p);
+		IntDomain result = switch (opcode) {
+			case Opcodes.IADD -> da.add(db);
+			case Opcodes.ISUB -> da.sub(db);
+			case Opcodes.IMUL -> da.mul(db);
+			case Opcodes.ISHL -> da.shl(db);
+			case Opcodes.ISHR -> da.shr(db);
+			case Opcodes.IUSHR -> da.ushr(db);
+			case Opcodes.IAND -> da.and(db);
+			case Opcodes.IOR -> da.or(db);
+			case Opcodes.IXOR -> da.xor(db);
+			default -> IntDomain.TOP;
+		};
+		return ColdValue.ofIntDomain(result, p);
 	}
 
 	@Nonnull
 	private static ColdValue evalLongBinary(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, @Nonnull InstructionSite site) {
 		Provenance p = Provenance.of(site, a.provenance(), b.provenance());
-		if (a instanceof ColdValue.ConcreteLong la) {
-			long x = la.value();
-			if ((opcode == Opcodes.LSHL || opcode == Opcodes.LSHR || opcode == Opcodes.LUSHR)
-					&& b instanceof ColdValue.ConcreteInt ib) {
-				int y = ib.value();
+		LongDomain da = LongDomain.fromValue(a);
+		if (opcode == Opcodes.LSHL || opcode == Opcodes.LSHR || opcode == Opcodes.LUSHR) {
+			IntDomain shift = IntDomain.fromValue(b);
+			if (da.isConstant() && shift.isConstant()) {
+				long x = da.min();
+				int y = shift.min();
 				return switch (opcode) {
 					case Opcodes.LSHL -> new ColdValue.ConcreteLong(x << y, p);
 					case Opcodes.LSHR -> new ColdValue.ConcreteLong(x >> y, p);
@@ -1000,26 +1051,44 @@ public final class ColdSpotVm {
 					default -> new ColdValue.UnknownValue(ValueKind.LONG, null, p);
 				};
 			}
-			if (b instanceof ColdValue.ConcreteLong lb) {
-				long y = lb.value();
-				return switch (opcode) {
-					case Opcodes.LADD -> new ColdValue.ConcreteLong(x + y, p);
-					case Opcodes.LSUB -> new ColdValue.ConcreteLong(x - y, p);
-					case Opcodes.LMUL -> new ColdValue.ConcreteLong(x * y, p);
-					case Opcodes.LDIV -> y == 0L
-							? new ColdValue.UnknownValue(ValueKind.LONG, null, p)
-							: new ColdValue.ConcreteLong(x / y, p);
-					case Opcodes.LREM -> y == 0L
-							? new ColdValue.UnknownValue(ValueKind.LONG, null, p)
-							: new ColdValue.ConcreteLong(x % y, p);
-					case Opcodes.LAND -> new ColdValue.ConcreteLong(x & y, p);
-					case Opcodes.LOR -> new ColdValue.ConcreteLong(x | y, p);
-					case Opcodes.LXOR -> new ColdValue.ConcreteLong(x ^ y, p);
-					default -> new ColdValue.UnknownValue(ValueKind.LONG, null, p);
-				};
-			}
+			LongDomain res = switch (opcode) {
+				case Opcodes.LSHL -> da.shl(shift);
+				case Opcodes.LSHR -> da.shr(shift);
+				case Opcodes.LUSHR -> da.ushr(shift);
+				default -> LongDomain.TOP;
+			};
+			return ColdValue.ofLongDomain(res, p);
 		}
-		return new ColdValue.UnknownValue(ValueKind.LONG, null, p);
+		LongDomain db = LongDomain.fromValue(b);
+		if (da.isConstant() && db.isConstant()) {
+			long x = da.min();
+			long y = db.min();
+			return switch (opcode) {
+				case Opcodes.LADD -> new ColdValue.ConcreteLong(x + y, p);
+				case Opcodes.LSUB -> new ColdValue.ConcreteLong(x - y, p);
+				case Opcodes.LMUL -> new ColdValue.ConcreteLong(x * y, p);
+				case Opcodes.LDIV -> y == 0L
+						? new ColdValue.UnknownValue(ValueKind.LONG, null, p)
+						: new ColdValue.ConcreteLong(x / y, p);
+				case Opcodes.LREM -> y == 0L
+						? new ColdValue.UnknownValue(ValueKind.LONG, null, p)
+						: new ColdValue.ConcreteLong(x % y, p);
+				case Opcodes.LAND -> new ColdValue.ConcreteLong(x & y, p);
+				case Opcodes.LOR -> new ColdValue.ConcreteLong(x | y, p);
+				case Opcodes.LXOR -> new ColdValue.ConcreteLong(x ^ y, p);
+				default -> new ColdValue.UnknownValue(ValueKind.LONG, null, p);
+			};
+		}
+		LongDomain result = switch (opcode) {
+			case Opcodes.LADD -> da.add(db);
+			case Opcodes.LSUB -> da.sub(db);
+			case Opcodes.LMUL -> da.mul(db);
+			case Opcodes.LAND -> da.and(db);
+			case Opcodes.LOR -> da.or(db);
+			case Opcodes.LXOR -> da.xor(db);
+			default -> LongDomain.TOP;
+		};
+		return ColdValue.ofLongDomain(result, p);
 	}
 
 	@Nonnull
@@ -1062,18 +1131,14 @@ public final class ColdSpotVm {
 	private static ColdValue evalConversion(int opcode, @Nonnull ColdValue a, @Nonnull InstructionSite site) {
 		Provenance p = Provenance.of(site, a.provenance());
 		return switch (opcode) {
-			case Opcodes.I2L -> a instanceof ColdValue.ConcreteInt i
-					? new ColdValue.ConcreteLong(i.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.LONG, null, p);
+			case Opcodes.I2L -> ColdValue.ofLongDomain(IntDomain.fromValue(a).toLongDomain(), p);
 			case Opcodes.I2F -> a instanceof ColdValue.ConcreteInt i
 					? new ColdValue.ConcreteFloat(i.value(), p)
 					: new ColdValue.UnknownValue(ValueKind.FLOAT, null, p);
 			case Opcodes.I2D -> a instanceof ColdValue.ConcreteInt i
 					? new ColdValue.ConcreteDouble(i.value(), p)
 					: new ColdValue.UnknownValue(ValueKind.DOUBLE, null, p);
-			case Opcodes.L2I -> a instanceof ColdValue.ConcreteLong l
-					? new ColdValue.ConcreteInt((int) l.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.INT, null, p);
+			case Opcodes.L2I -> ColdValue.ofIntDomain(LongDomain.fromValue(a).toIntDomain(), p);
 			case Opcodes.L2F -> a instanceof ColdValue.ConcreteLong l
 					? new ColdValue.ConcreteFloat((float) l.value(), p)
 					: new ColdValue.UnknownValue(ValueKind.FLOAT, null, p);
@@ -1098,15 +1163,9 @@ public final class ColdSpotVm {
 			case Opcodes.D2F -> a instanceof ColdValue.ConcreteDouble d
 					? new ColdValue.ConcreteFloat((float) d.value(), p)
 					: new ColdValue.UnknownValue(ValueKind.FLOAT, null, p);
-			case Opcodes.I2B -> a instanceof ColdValue.ConcreteInt i
-					? new ColdValue.ConcreteInt((byte) i.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.INT, null, p);
-			case Opcodes.I2C -> a instanceof ColdValue.ConcreteInt i
-					? new ColdValue.ConcreteInt((char) i.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.INT, null, p);
-			case Opcodes.I2S -> a instanceof ColdValue.ConcreteInt i
-					? new ColdValue.ConcreteInt((short) i.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.INT, null, p);
+			case Opcodes.I2B -> ColdValue.ofIntDomain(IntDomain.fromValue(a).i2b(), p);
+			case Opcodes.I2C -> ColdValue.ofIntDomain(IntDomain.fromValue(a).i2c(), p);
+			case Opcodes.I2S -> ColdValue.ofIntDomain(IntDomain.fromValue(a).i2s(), p);
 			default -> new ColdValue.UnknownValue(ValueKind.INT, null, p);
 		};
 	}
@@ -1114,8 +1173,24 @@ public final class ColdSpotVm {
 	@Nonnull
 	private static ColdValue evalComparison(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, @Nonnull InstructionSite site) {
 		Provenance p = Provenance.of(site, a.provenance(), b.provenance());
-		if (opcode == Opcodes.LCMP && a instanceof ColdValue.ConcreteLong la && b instanceof ColdValue.ConcreteLong lb) {
-			return new ColdValue.ConcreteInt(Long.compare(la.value(), lb.value()), p);
+		if (opcode == Opcodes.LCMP) {
+			LongDomain la = LongDomain.fromValue(a);
+			LongDomain lb = LongDomain.fromValue(b);
+			if (la.max() < lb.min()) {
+				return new ColdValue.ConcreteInt(-1, p);
+			}
+			if (la.min() > lb.max()) {
+				return new ColdValue.ConcreteInt(1, p);
+			}
+			if (la.isConstant() && lb.isConstant() && la.min() == lb.min()) {
+				return new ColdValue.ConcreteInt(0, p);
+			}
+			boolean bitsConflict = ((la.knownOnes() & lb.knownZeros()) | (la.knownZeros() & lb.knownOnes())) != 0L;
+			if (bitsConflict) {
+				// Result is either -1 or +1, both of which have LSB = 1 (non-zero)
+				return ColdValue.ofIntDomain(IntDomain.of(0, 1, -1, 1), p);
+			}
+			return new ColdValue.UnknownValue(ValueKind.INT, null, p);
 		}
 		if ((opcode == Opcodes.FCMPL || opcode == Opcodes.FCMPG)
 				&& a instanceof ColdValue.ConcreteFloat fa && b instanceof ColdValue.ConcreteFloat fb) {
@@ -1150,19 +1225,40 @@ public final class ColdSpotVm {
 			if (a instanceof ColdValue.ObjectRef) return Boolean.TRUE;
 			return null;
 		}
-		if (a instanceof ColdValue.ConcreteInt ci) {
-			int v = ci.value();
-			return switch (opcode) {
-				case Opcodes.IFEQ -> v == 0;
-				case Opcodes.IFNE -> v != 0;
-				case Opcodes.IFLT -> v < 0;
-				case Opcodes.IFGE -> v >= 0;
-				case Opcodes.IFGT -> v > 0;
-				case Opcodes.IFLE -> v <= 0;
-				default -> null;
-			};
-		}
-		return null;
+		IntDomain d = IntDomain.fromValue(a);
+		return switch (opcode) {
+			case Opcodes.IFEQ -> {
+				if (d.isConstant()) yield d.min() == 0;
+				if (d.knownOnes() != 0 || d.min() > 0 || d.max() < 0) yield Boolean.FALSE;
+				yield null;
+			}
+			case Opcodes.IFNE -> {
+				if (d.isConstant()) yield d.min() != 0;
+				if (d.knownOnes() != 0 || d.min() > 0 || d.max() < 0) yield Boolean.TRUE;
+				yield null;
+			}
+			case Opcodes.IFLT -> {
+				if (d.max() < 0) yield Boolean.TRUE;
+				if (d.min() >= 0) yield Boolean.FALSE;
+				yield null;
+			}
+			case Opcodes.IFGE -> {
+				if (d.min() >= 0) yield Boolean.TRUE;
+				if (d.max() < 0) yield Boolean.FALSE;
+				yield null;
+			}
+			case Opcodes.IFGT -> {
+				if (d.min() > 0) yield Boolean.TRUE;
+				if (d.max() <= 0) yield Boolean.FALSE;
+				yield null;
+			}
+			case Opcodes.IFLE -> {
+				if (d.max() <= 0) yield Boolean.TRUE;
+				if (d.min() > 0) yield Boolean.FALSE;
+				yield null;
+			}
+			default -> null;
+		};
 	}
 
 	@Nullable
@@ -1179,20 +1275,42 @@ public final class ColdSpotVm {
 			}
 			return null;
 		}
-		if (a instanceof ColdValue.ConcreteInt ia && b instanceof ColdValue.ConcreteInt ib) {
-			int x = ia.value();
-			int y = ib.value();
-			return switch (opcode) {
-				case Opcodes.IF_ICMPEQ -> x == y;
-				case Opcodes.IF_ICMPNE -> x != y;
-				case Opcodes.IF_ICMPLT -> x < y;
-				case Opcodes.IF_ICMPGE -> x >= y;
-				case Opcodes.IF_ICMPGT -> x > y;
-				case Opcodes.IF_ICMPLE -> x <= y;
-				default -> null;
-			};
-		}
-		return null;
+		IntDomain da = IntDomain.fromValue(a);
+		IntDomain db = IntDomain.fromValue(b);
+		boolean bitsConflict = ((da.knownOnes() & db.knownZeros()) | (da.knownZeros() & db.knownOnes())) != 0;
+		return switch (opcode) {
+			case Opcodes.IF_ICMPEQ -> {
+				if (da.isConstant() && db.isConstant()) yield da.min() == db.min();
+				if (da.max() < db.min() || da.min() > db.max() || bitsConflict) yield Boolean.FALSE;
+				yield null;
+			}
+			case Opcodes.IF_ICMPNE -> {
+				if (da.isConstant() && db.isConstant()) yield da.min() != db.min();
+				if (da.max() < db.min() || da.min() > db.max() || bitsConflict) yield Boolean.TRUE;
+				yield null;
+			}
+			case Opcodes.IF_ICMPLT -> {
+				if (da.max() < db.min()) yield Boolean.TRUE;
+				if (da.min() >= db.max()) yield Boolean.FALSE;
+				yield null;
+			}
+			case Opcodes.IF_ICMPGE -> {
+				if (da.min() >= db.max()) yield Boolean.TRUE;
+				if (da.max() < db.min()) yield Boolean.FALSE;
+				yield null;
+			}
+			case Opcodes.IF_ICMPGT -> {
+				if (da.min() > db.max()) yield Boolean.TRUE;
+				if (da.max() <= db.min()) yield Boolean.FALSE;
+				yield null;
+			}
+			case Opcodes.IF_ICMPLE -> {
+				if (da.max() <= db.min()) yield Boolean.TRUE;
+				if (da.min() > db.max()) yield Boolean.FALSE;
+				yield null;
+			}
+			default -> null;
+		};
 	}
 
 	@Nonnull
@@ -1269,6 +1387,7 @@ public final class ColdSpotVm {
 		final Map<InstructionSite, ColdValue> producedValues = new HashMap<>();
 		final Map<InstructionSite, BranchOutcome> branchOutcomes = new HashMap<>();
 		final Set<InstructionSite> reachedSites = new LinkedHashSet<>();
+		final Set<InstructionSite> impureCallSites = new LinkedHashSet<>();
 		final Map<InstructionSite, Integer> branchVisits = new HashMap<>();
 		boolean truncatedByBudget;
 		int stepsExecuted;

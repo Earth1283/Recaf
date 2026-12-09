@@ -36,6 +36,7 @@ public record ExecutionResult(
 		@Nonnull Map<InstructionSite, ColdValue> producedValues,
 		@Nonnull Map<InstructionSite, BranchOutcome> branchOutcomes,
 		@Nonnull Set<InstructionSite> reachedSites,
+		@Nonnull Set<InstructionSite> impureCallSites,
 		boolean truncatedByBudget,
 		int stepsExecuted
 ) {
@@ -43,5 +44,14 @@ public record ExecutionResult(
 		producedValues = Collections.unmodifiableMap(producedValues);
 		branchOutcomes = Collections.unmodifiableMap(branchOutcomes);
 		reachedSites = Collections.unmodifiableSet(reachedSites);
+		impureCallSites = Collections.unmodifiableSet(impureCallSites);
+	}
+
+	/**
+	 * @return {@code true} if the call at {@code site} had no observed side effects
+	 * on static fields or pre-existing heap objects.
+	 */
+	public boolean isPureCall(@Nonnull InstructionSite site) {
+		return !impureCallSites.contains(site);
 	}
 }
