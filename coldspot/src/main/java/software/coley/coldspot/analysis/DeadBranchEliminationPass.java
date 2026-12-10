@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Sound dead-branch elimination pass driven by ColdSpot {@link BranchOutcome}s
@@ -50,19 +51,24 @@ public final class DeadBranchEliminationPass {
 		}
 
 		List<BranchRewrite> rewrites = new ArrayList<>();
+		List<SwitchRewrite> switchRewrites = new ArrayList<>();
 		for (int i = 0; i < insns.size(); i++) {
 			AbstractInsnNode insn = insns.get(i);
-			if (!(insn instanceof JumpInsnNode ji)) {
-				continue;
-			}
-			int pops = poppedOperandsForConditionalJump(ji.getOpcode());
-			if (pops == 0) {
-				continue;
-			}
 			InstructionSite site = new InstructionSite(owner.name, method.name, method.desc, i);
-			BranchOutcome outcome = result.branchOutcomes().get(site);
-			if (outcome == BranchOutcome.ALWAYS_TAKEN || outcome == BranchOutcome.ALWAYS_FALLTHROUGH) {
-				rewrites.add(new BranchRewrite(ji, outcome, pops));
+			if (insn instanceof JumpInsnNode ji) {
+				int pops = poppedOperandsForConditionalJump(ji.getOpcode());
+				if (pops == 0) {
+					continue;
+				}
+				BranchOutcome outcome = result.branchOutcomes().get(site);
+				if (outcome == BranchOutcome.ALWAYS_TAKEN || outcome == BranchOutcome.ALWAYS_FALLTHROUGH) {
+					rewrites.add(new BranchRewrite(ji, outcome, pops));
+				}
+			} else if (insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode) {
+				Set<LabelNode> targets = result.switchTargets().get(site);
+				if (targets != null && targets.size() == 1) {
+					switchRewrites.add(new SwitchRewrite(insn, targets.iterator().next()));
+				}
 			}
 		}
 
@@ -75,6 +81,12 @@ public final class DeadBranchEliminationPass {
 				insns.insertBefore(rw.jump, new JumpInsnNode(Opcodes.GOTO, rw.jump.label));
 			}
 			insns.remove(rw.jump);
+			changes++;
+		}
+		for (SwitchRewrite sw : switchRewrites) {
+			insns.insertBefore(sw.switchInsn, new InsnNode(Opcodes.POP));
+			insns.insertBefore(sw.switchInsn, new JumpInsnNode(Opcodes.GOTO, sw.target));
+			insns.remove(sw.switchInsn);
 			changes++;
 		}
 
@@ -236,5 +248,8 @@ public final class DeadBranchEliminationPass {
 	}
 
 	private record BranchRewrite(@Nonnull JumpInsnNode jump, @Nonnull BranchOutcome outcome, int pops) {
+	}
+
+	private record SwitchRewrite(@Nonnull AbstractInsnNode switchInsn, @Nonnull LabelNode target) {
 	}
 }

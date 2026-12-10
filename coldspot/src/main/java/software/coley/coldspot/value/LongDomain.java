@@ -223,6 +223,49 @@ public record LongDomain(long knownZeros, long knownOnes, long min, long max) {
 	}
 
 	@Nonnull
+	public LongDomain div(@Nonnull LongDomain divisor) {
+		Long dObj = divisor.asConstant();
+		if (dObj == null || dObj == 0L) {
+			return TOP;
+		}
+		long d = dObj;
+		if (d > 0L) {
+			return of(0L, 0L, min / d, max / d);
+		}
+		if (d != -1L || min > Long.MIN_VALUE) {
+			return of(0L, 0L, max / d, min / d);
+		}
+		return TOP;
+	}
+
+	@Nonnull
+	public LongDomain rem(@Nonnull LongDomain divisor) {
+		Long dObj = divisor.asConstant();
+		if (dObj == null || dObj == 0L) {
+			return TOP;
+		}
+		long d = dObj;
+		if (d == Long.MIN_VALUE) {
+			if (min >= 0L) {
+				return of(0L, 0L, 0L, max);
+			}
+			if (max <= 0L) {
+				return of(0L, 0L, min == Long.MIN_VALUE ? Long.MIN_VALUE + 1L : min, 0L);
+			}
+			return TOP;
+		}
+		long absD = Math.abs(d);
+		long maxRem = absD - 1L;
+		if (min >= 0L) {
+			return of(0L, 0L, 0L, Math.min(max, maxRem));
+		}
+		if (max <= 0L) {
+			return of(0L, 0L, Math.max(min, -maxRem), 0L);
+		}
+		return of(0L, 0L, -maxRem, maxRem);
+	}
+
+	@Nonnull
 	public IntDomain toIntDomain() {
 		int rMin = (min >= Integer.MIN_VALUE && max <= Integer.MAX_VALUE) ? (int) min : Integer.MIN_VALUE;
 		int rMax = (min >= Integer.MIN_VALUE && max <= Integer.MAX_VALUE) ? (int) max : Integer.MAX_VALUE;

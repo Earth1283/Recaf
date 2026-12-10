@@ -27,6 +27,8 @@ import org.objectweb.asm.tree.VarInsnNode;
 import software.coley.coldspot.heap.ColdHeap;
 import software.coley.coldspot.heap.FieldKey;
 import software.coley.coldspot.heap.HeapObject;
+import software.coley.coldspot.program.MethodKey;
+import software.coley.coldspot.program.ObservedCallArgs;
 import software.coley.coldspot.value.ColdValue;
 import software.coley.coldspot.value.InstructionSite;
 import software.coley.coldspot.value.IntDomain;
@@ -38,6 +40,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -87,15 +90,45 @@ public final class ColdSpotVm {
 	 */
 	@Nonnull
 	public ExecutionResult analyzeMethod(@Nonnull ClassNode owner, @Nonnull MethodNode method) {
-		List<ColdValue> args = new ArrayList<>();
-		if ((method.access & Opcodes.ACC_STATIC) == 0) {
-			args.add(new ColdValue.UnknownValue(ValueKind.REFERENCE, owner.name, Provenance.EMPTY));
+		return analyzeMethod(owner, method, null, null);
+	}
+
+	/**
+	 * Analyzes a method with optional whole-program specialized argument domains and
+	 * effectively-final static field constants.
+	 */
+	@Nonnull
+	public ExecutionResult analyzeMethod(
+			@Nonnull ClassNode owner,
+			@Nonnull MethodNode method,
+			@Nullable ObservedCallArgs specializedArgs,
+			@Nullable Map<FieldKey, Object> constantStaticFields
+	) {
+		ColdHeap initialHeap = new ColdHeap();
+		if (constantStaticFields != null && !constantStaticFields.isEmpty()) {
+			for (Map.Entry<FieldKey, Object> entry : constantStaticFields.entrySet()) {
+				ColdValue val = constantToColdValue(entry.getValue(), initialHeap);
+				if (val != null) {
+					initialHeap.putStaticField(entry.getKey(), val);
+				}
+			}
 		}
-		for (Type argType : Type.getArgumentTypes(method.desc)) {
-			String knownType = argType.getSort() == Type.OBJECT ? argType.getInternalName() : null;
-			args.add(new ColdValue.UnknownValue(ValueKind.fromAsmType(argType), knownType, Provenance.EMPTY));
+
+		int expectedArity = Type.getArgumentTypes(method.desc).length + ((method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0);
+		List<ColdValue> args;
+		if (specializedArgs != null && specializedArgs.size() == expectedArity) {
+			args = specializedArgs.materializeIntoHeap(initialHeap);
+		} else {
+			args = new ArrayList<>(expectedArity);
+			if ((method.access & Opcodes.ACC_STATIC) == 0) {
+				args.add(new ColdValue.UnknownValue(ValueKind.REFERENCE, owner.name, Provenance.EMPTY));
+			}
+			for (Type argType : Type.getArgumentTypes(method.desc)) {
+				String knownType = argType.getSort() == Type.OBJECT ? argType.getInternalName() : null;
+				args.add(new ColdValue.UnknownValue(ValueKind.fromAsmType(argType), knownType, Provenance.EMPTY));
+			}
 		}
-		return execute(owner, method, args);
+		return execute(owner, method, args, initialHeap);
 	}
 
 	/**
@@ -107,8 +140,20 @@ public final class ColdSpotVm {
 			@Nonnull MethodNode method,
 			@Nonnull List<ColdValue> args
 	) {
+		return execute(owner, method, args, new ColdHeap());
+	}
+
+	/**
+	 * Executes a resolved {@link MethodNode} with explicit initial arguments and pre-seeded heap.
+	 */
+	@Nonnull
+	public ExecutionResult execute(
+			@Nonnull ClassNode owner,
+			@Nonnull MethodNode method,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap initialHeap
+	) {
 		ExecContext ctx = new ExecContext();
-		ColdHeap initialHeap = new ColdHeap();
 		Frame rootFrame = createFrame(owner, method, args, initialHeap.currentAllocationMark());
 
 		Deque<Frame> initialStack = new ArrayDeque<>();
@@ -128,9 +173,13 @@ public final class ColdSpotVm {
 				ctx.returnValue,
 				lastHeap,
 				ctx.producedValues,
+				ctx.producedStrings,
 				ctx.branchOutcomes,
+				ctx.switchTargets,
 				ctx.reachedSites,
 				ctx.impureCallSites,
+				ctx.calledMethods,
+				ctx.observedCallArgs,
 				ctx.truncatedByBudget,
 				ctx.stepsExecuted
 		);
@@ -164,6 +213,7 @@ public final class ColdSpotVm {
 			ctx.stepsExecuted++;
 			InstructionSite site = frame.currentSite();
 			ctx.reachedSites.add(site);
+			ctx.currentHeap = state.heap;
 
 			switch (opcode) {
 				case Opcodes.NOP -> frame.pc++;
@@ -206,12 +256,13 @@ public final class ColdSpotVm {
 					VarInsnNode vi = (VarInsnNode) insn;
 					ColdValue val = getLocal(frame, vi.var, opcode);
 					ColdValue loaded = val.withProvenance(Provenance.of(site, val.provenance()));
-					pushProduced(frame, ctx, site, loaded);
+					pushProduced(frame, ctx, site, loaded, vi.var);
 					frame.pc++;
 				}
 				case Opcodes.ISTORE, Opcodes.LSTORE, Opcodes.FSTORE, Opcodes.DSTORE, Opcodes.ASTORE -> {
 					VarInsnNode vi = (VarInsnNode) insn;
 					ColdValue val = frame.pop();
+					frame.invalidateLocalOrigin(vi.var);
 					ColdValue stored = val.withProvenance(Provenance.of(site, val.provenance()));
 					setLocal(frame, vi.var, stored);
 					frame.pc++;
@@ -219,6 +270,7 @@ public final class ColdSpotVm {
 				case Opcodes.IINC -> {
 					IincInsnNode iinc = (IincInsnNode) insn;
 					ColdValue cur = getLocal(frame, iinc.var, Opcodes.ILOAD);
+					frame.invalidateLocalOrigin(iinc.var);
 					Provenance p = Provenance.of(site, cur.provenance());
 					IntDomain nextDom = IntDomain.fromValue(cur).add(IntDomain.constant(iinc.incr));
 					ColdValue next = ColdValue.ofIntDomain(nextDom, p);
@@ -238,106 +290,124 @@ public final class ColdSpotVm {
 					frame.pc++;
 				}
 				case Opcodes.DUP -> {
+					int o1 = frame.peekOrigin();
 					ColdValue v1 = frame.pop();
-					frame.push(v1);
-					frame.push(v1);
+					frame.push(v1, o1);
+					frame.push(v1, o1);
 					frame.pc++;
 				}
 				case Opcodes.DUP_X1 -> {
+					int o1 = frame.peekOrigin();
 					ColdValue v1 = frame.pop();
+					int o2 = frame.peekOrigin();
 					ColdValue v2 = frame.pop();
-					frame.push(v1);
-					frame.push(v2);
-					frame.push(v1);
+					frame.push(v1, o1);
+					frame.push(v2, o2);
+					frame.push(v1, o1);
 					frame.pc++;
 				}
 				case Opcodes.DUP_X2 -> {
+					int o1 = frame.peekOrigin();
 					ColdValue v1 = frame.pop();
+					int o2 = frame.peekOrigin();
 					ColdValue v2 = frame.pop();
 					if (v2.kind().category() == 2) {
-						frame.push(v1);
-						frame.push(v2);
-						frame.push(v1);
+						frame.push(v1, o1);
+						frame.push(v2, o2);
+						frame.push(v1, o1);
 					} else {
+						int o3 = frame.peekOrigin();
 						ColdValue v3 = frame.pop();
-						frame.push(v1);
-						frame.push(v3);
-						frame.push(v2);
-						frame.push(v1);
+						frame.push(v1, o1);
+						frame.push(v3, o3);
+						frame.push(v2, o2);
+						frame.push(v1, o1);
 					}
 					frame.pc++;
 				}
 				case Opcodes.DUP2 -> {
+					int o1 = frame.peekOrigin();
 					ColdValue v1 = frame.pop();
 					if (v1.kind().category() == 2) {
-						frame.push(v1);
-						frame.push(v1);
+						frame.push(v1, o1);
+						frame.push(v1, o1);
 					} else {
+						int o2 = frame.peekOrigin();
 						ColdValue v2 = frame.pop();
-						frame.push(v2);
-						frame.push(v1);
-						frame.push(v2);
-						frame.push(v1);
+						frame.push(v2, o2);
+						frame.push(v1, o1);
+						frame.push(v2, o2);
+						frame.push(v1, o1);
 					}
 					frame.pc++;
 				}
 				case Opcodes.DUP2_X1 -> {
+					int o1 = frame.peekOrigin();
 					ColdValue v1 = frame.pop();
+					int o2 = frame.peekOrigin();
 					ColdValue v2 = frame.pop();
 					if (v1.kind().category() == 2) {
-						frame.push(v1);
-						frame.push(v2);
-						frame.push(v1);
+						frame.push(v1, o1);
+						frame.push(v2, o2);
+						frame.push(v1, o1);
 					} else {
+						int o3 = frame.peekOrigin();
 						ColdValue v3 = frame.pop();
-						frame.push(v2);
-						frame.push(v1);
-						frame.push(v3);
-						frame.push(v2);
-						frame.push(v1);
+						frame.push(v2, o2);
+						frame.push(v1, o1);
+						frame.push(v3, o3);
+						frame.push(v2, o2);
+						frame.push(v1, o1);
 					}
 					frame.pc++;
 				}
 				case Opcodes.DUP2_X2 -> {
+					int o1 = frame.peekOrigin();
 					ColdValue v1 = frame.pop();
+					int o2 = frame.peekOrigin();
 					ColdValue v2 = frame.pop();
 					if (v1.kind().category() == 2) {
 						if (v2.kind().category() == 2) {
-							frame.push(v1);
-							frame.push(v2);
-							frame.push(v1);
+							frame.push(v1, o1);
+							frame.push(v2, o2);
+							frame.push(v1, o1);
 						} else {
+							int o3 = frame.peekOrigin();
 							ColdValue v3 = frame.pop();
-							frame.push(v1);
-							frame.push(v3);
-							frame.push(v2);
-							frame.push(v1);
+							frame.push(v1, o1);
+							frame.push(v3, o3);
+							frame.push(v2, o2);
+							frame.push(v1, o1);
 						}
 					} else {
+						int o3 = frame.peekOrigin();
 						ColdValue v3 = frame.pop();
 						if (v3.kind().category() == 2) {
-							frame.push(v2);
-							frame.push(v1);
-							frame.push(v3);
-							frame.push(v2);
-							frame.push(v1);
+							frame.push(v2, o2);
+							frame.push(v1, o1);
+							frame.push(v3, o3);
+							frame.push(v2, o2);
+							frame.push(v1, o1);
 						} else {
+							int o4 = frame.peekOrigin();
 							ColdValue v4 = frame.pop();
-							frame.push(v2);
-							frame.push(v1);
-							frame.push(v4);
-							frame.push(v3);
-							frame.push(v2);
-							frame.push(v1);
+							frame.push(v2, o2);
+							frame.push(v1, o1);
+							frame.push(v4, o4);
+							frame.push(v3, o3);
+							frame.push(v2, o2);
+							frame.push(v1, o1);
 						}
 					}
 					frame.pc++;
 				}
 				case Opcodes.SWAP -> {
+					int o1 = frame.peekOrigin();
 					ColdValue v1 = frame.pop();
+					int o2 = frame.peekOrigin();
 					ColdValue v2 = frame.pop();
-					frame.push(v1);
-					frame.push(v2);
+					frame.push(v1, o1);
+					frame.push(v2, o2);
 					frame.pc++;
 				}
 				case Opcodes.IADD, Opcodes.ISUB, Opcodes.IMUL, Opcodes.IDIV, Opcodes.IREM,
@@ -414,17 +484,20 @@ public final class ColdSpotVm {
 				case Opcodes.IFEQ, Opcodes.IFNE, Opcodes.IFLT, Opcodes.IFGE, Opcodes.IFGT, Opcodes.IFLE,
 						Opcodes.IFNULL, Opcodes.IFNONNULL -> {
 					JumpInsnNode ji = (JumpInsnNode) insn;
+					int aOrigin = frame.peekOrigin();
 					ColdValue a = frame.pop();
 					Boolean taken = evalUnaryJump(opcode, a);
-					handleConditionalJump(state, frame, site, ji.label, taken, ctx, worklist);
+					handleUnaryConditionalJump(state, frame, site, opcode, ji.label, a, aOrigin, taken, ctx, worklist);
 				}
 				case Opcodes.IF_ICMPEQ, Opcodes.IF_ICMPNE, Opcodes.IF_ICMPLT, Opcodes.IF_ICMPGE,
 						Opcodes.IF_ICMPGT, Opcodes.IF_ICMPLE, Opcodes.IF_ACMPEQ, Opcodes.IF_ACMPNE -> {
 					JumpInsnNode ji = (JumpInsnNode) insn;
+					int bOrigin = frame.peekOrigin();
 					ColdValue b = frame.pop();
+					int aOrigin = frame.peekOrigin();
 					ColdValue a = frame.pop();
 					Boolean taken = evalBinaryJump(opcode, a, b);
-					handleConditionalJump(state, frame, site, ji.label, taken, ctx, worklist);
+					handleBinaryConditionalJump(state, frame, site, opcode, ji.label, a, aOrigin, b, bOrigin, taken, ctx, worklist);
 				}
 				case Opcodes.GOTO -> {
 					JumpInsnNode ji = (JumpInsnNode) insn;
@@ -436,9 +509,10 @@ public final class ColdSpotVm {
 					if (key instanceof ColdValue.ConcreteInt ci) {
 						int idx = ci.value() - ts.min;
 						LabelNode target = (idx >= 0 && idx < ts.labels.size()) ? ts.labels.get(idx) : ts.dflt;
+						ctx.recordSwitchTarget(site, target);
 						frame.pc = frame.indexOf(target);
 					} else {
-						handleUnknownSwitch(state, frame, site, ts.labels, ts.dflt, ctx, worklist);
+						handleTableSwitch(state, frame, site, ts, key, ctx, worklist);
 					}
 				}
 				case Opcodes.LOOKUPSWITCH -> {
@@ -452,9 +526,10 @@ public final class ColdSpotVm {
 								break;
 							}
 						}
+						ctx.recordSwitchTarget(site, target);
 						frame.pc = frame.indexOf(target);
 					} else {
-						handleUnknownSwitch(state, frame, site, ls.labels, ls.dflt, ctx, worklist);
+						handleLookupSwitch(state, frame, site, ls, key, ctx, worklist);
 					}
 				}
 				case Opcodes.NEWARRAY -> {
@@ -542,6 +617,27 @@ public final class ColdSpotVm {
 				}
 				case Opcodes.GETSTATIC -> {
 					FieldInsnNode fi = (FieldInsnNode) insn;
+					if ("java/nio/charset/StandardCharsets".equals(fi.owner)
+							&& "Ljava/nio/charset/Charset;".equals(fi.desc)) {
+						String charsetName = switch (fi.name) {
+							case "UTF_8" -> "UTF-8";
+							case "ISO_8859_1" -> "ISO-8859-1";
+							case "US_ASCII" -> "US-ASCII";
+							case "UTF_16" -> "UTF-16";
+							case "UTF_16BE" -> "UTF-16BE";
+							case "UTF_16LE" -> "UTF-16LE";
+							default -> null;
+						};
+						if (charsetName != null) {
+							HeapObject.HeapInstance cs = state.heap.newInstance("java/nio/charset/Charset");
+							HeapObject.HeapString nameStr = state.heap.newString(charsetName);
+							Provenance p = Provenance.of(site);
+							cs.putField("name", "Ljava/lang/String;", new ColdValue.ObjectRef(nameStr.id(), "java/lang/String", p));
+							pushProduced(frame, ctx, site, new ColdValue.ObjectRef(cs.id(), "java/nio/charset/Charset", p));
+							frame.pc++;
+							continue;
+						}
+					}
 					if (maybeTriggerClinit(state, fi.owner)) {
 						continue;
 					}
@@ -615,6 +711,8 @@ public final class ColdSpotVm {
 					if (val instanceof ColdValue.NullRef) {
 						res = new ColdValue.ConcreteInt(0, p);
 					} else if (val instanceof ColdValue.ObjectRef ref && ref.internalType().equals(ti.desc)) {
+						res = new ColdValue.ConcreteInt(1, p);
+					} else if (val instanceof ColdValue.UnknownValue u && u.nonNull() && ti.desc.equals(u.knownType())) {
 						res = new ColdValue.ConcreteInt(1, p);
 					} else {
 						res = new ColdValue.UnknownValue(ValueKind.INT, null, p);
@@ -752,21 +850,31 @@ public final class ColdSpotVm {
 		}
 
 		if (resolved != null && resolved.method.instructions.size() > 0) {
+			List<ColdValue> calleeArgs = new ArrayList<>(args.size() + 1);
+			if (receiver != null) {
+				calleeArgs.add(receiver);
+			}
+			calleeArgs.addAll(args);
+			MethodKey targetKey = new MethodKey(resolved.owner.name, resolved.method.name, resolved.method.desc);
+			ctx.calledMethods.add(targetKey);
+			ctx.recordCallArgs(targetKey, ObservedCallArgs.fromCallSite(calleeArgs, state.heap));
+
 			if (state.callStack.size() >= config.maxCallDepth()) {
 				ctx.truncatedByBudget = true;
 				frame.hasSideEffects = true;
 				ctx.impureCallSites.add(site);
 			} else {
-				List<ColdValue> calleeArgs = new ArrayList<>(args.size() + 1);
-				if (receiver != null) {
-					calleeArgs.add(receiver);
-				}
-				calleeArgs.addAll(args);
 				Frame callee = createFrame(resolved.owner, resolved.method, calleeArgs, state.heap.currentAllocationMark());
 				state.callStack.push(callee);
 				return;
 			}
 		} else {
+			if (resolved != null) {
+				ctx.calledMethods.add(new MethodKey(resolved.owner.name, resolved.method.name, resolved.method.desc));
+			} else if (!mi.owner.startsWith("java/") && !mi.owner.startsWith("javax/")
+					&& !mi.owner.startsWith("sun/") && !mi.owner.startsWith("jdk/")) {
+				ctx.calledMethods.add(new MethodKey(mi.owner, mi.name, mi.desc));
+			}
 			// External or unresolvable call: conservatively treat as impure
 			frame.hasSideEffects = true;
 			ctx.impureCallSites.add(site);
@@ -803,11 +911,14 @@ public final class ColdSpotVm {
 		return true;
 	}
 
-	private void handleConditionalJump(
+	private void handleUnaryConditionalJump(
 			@Nonnull VmState state,
 			@Nonnull Frame frame,
 			@Nonnull InstructionSite site,
+			int opcode,
 			@Nonnull LabelNode target,
+			@Nonnull ColdValue a,
+			int aOrigin,
 			@Nullable Boolean taken,
 			@Nonnull ExecContext ctx,
 			@Nonnull ArrayDeque<VmState> worklist
@@ -822,25 +933,60 @@ public final class ColdSpotVm {
 		if (Boolean.TRUE.equals(taken)) {
 			ctx.recordBranch(site, BranchOutcome.ALWAYS_TAKEN);
 			frame.pc = frame.indexOf(target);
-		} else if (Boolean.FALSE.equals(taken)) {
+			return;
+		}
+		if (Boolean.FALSE.equals(taken)) {
 			ctx.recordBranch(site, BranchOutcome.ALWAYS_FALLTHROUGH);
 			frame.pc++;
-		} else {
-			ctx.recordBranch(site, BranchOutcome.BOTH);
-			// Fork taken branch onto worklist, continue fallthrough on current state
-			VmState forked = state.copy();
-			forked.callStack.peek().pc = frame.indexOf(target);
-			worklist.add(forked);
-			frame.pc++;
+			return;
 		}
+
+		ColdValue takenLocal = aOrigin >= 0 ? refineUnaryValue(opcode, a, true) : a;
+		ColdValue fallLocal = aOrigin >= 0 ? refineUnaryValue(opcode, a, false) : a;
+		if (takenLocal == null && fallLocal == null) {
+			state.callStack.clear();
+			return;
+		}
+		if (fallLocal == null) {
+			ctx.recordBranch(site, BranchOutcome.ALWAYS_TAKEN);
+			if (aOrigin >= 0 && takenLocal != null) {
+				setLocal(frame, aOrigin, takenLocal);
+			}
+			frame.pc = frame.indexOf(target);
+			return;
+		}
+		if (takenLocal == null) {
+			ctx.recordBranch(site, BranchOutcome.ALWAYS_FALLTHROUGH);
+			if (aOrigin >= 0) {
+				setLocal(frame, aOrigin, fallLocal);
+			}
+			frame.pc++;
+			return;
+		}
+
+		ctx.recordBranch(site, BranchOutcome.BOTH);
+		VmState forked = state.copy();
+		Frame forkedFrame = forked.callStack.peek();
+		if (aOrigin >= 0) {
+			setLocal(forkedFrame, aOrigin, takenLocal);
+			setLocal(frame, aOrigin, fallLocal);
+		}
+		forkedFrame.pc = frame.indexOf(target);
+		worklist.add(forked);
+		frame.pc++;
 	}
 
-	private void handleUnknownSwitch(
+	private void handleBinaryConditionalJump(
 			@Nonnull VmState state,
 			@Nonnull Frame frame,
 			@Nonnull InstructionSite site,
-			@Nonnull List<LabelNode> labels,
-			@Nonnull LabelNode dflt,
+			int opcode,
+			@Nonnull LabelNode target,
+			@Nonnull ColdValue a,
+			int aOrigin,
+			@Nonnull ColdValue b,
+			int bOrigin,
+			@Nullable Boolean taken,
 			@Nonnull ExecContext ctx,
 			@Nonnull ArrayDeque<VmState> worklist
 	) {
@@ -850,10 +996,245 @@ public final class ColdSpotVm {
 			state.callStack.clear();
 			return;
 		}
-		Set<LabelNode> uniqueTargets = new LinkedHashSet<>(labels);
-		uniqueTargets.add(dflt);
+
+		if (Boolean.TRUE.equals(taken)) {
+			ctx.recordBranch(site, BranchOutcome.ALWAYS_TAKEN);
+			frame.pc = frame.indexOf(target);
+			return;
+		}
+		if (Boolean.FALSE.equals(taken)) {
+			ctx.recordBranch(site, BranchOutcome.ALWAYS_FALLTHROUGH);
+			frame.pc++;
+			return;
+		}
+
+		ColdValue takenA = aOrigin >= 0 ? refineBinaryLeft(opcode, a, b, true) : a;
+		ColdValue fallA = aOrigin >= 0 ? refineBinaryLeft(opcode, a, b, false) : a;
+		ColdValue takenB = bOrigin >= 0 ? refineBinaryRight(opcode, a, b, true) : b;
+		ColdValue fallB = bOrigin >= 0 ? refineBinaryRight(opcode, a, b, false) : b;
+
+		boolean takenFeasible = takenA != null && takenB != null;
+		boolean fallFeasible = fallA != null && fallB != null;
+		if (!takenFeasible && !fallFeasible) {
+			state.callStack.clear();
+			return;
+		}
+		if (!fallFeasible) {
+			ctx.recordBranch(site, BranchOutcome.ALWAYS_TAKEN);
+			if (aOrigin >= 0) setLocal(frame, aOrigin, takenA);
+			if (bOrigin >= 0) setLocal(frame, bOrigin, takenB);
+			frame.pc = frame.indexOf(target);
+			return;
+		}
+		if (!takenFeasible) {
+			ctx.recordBranch(site, BranchOutcome.ALWAYS_FALLTHROUGH);
+			if (aOrigin >= 0) setLocal(frame, aOrigin, fallA);
+			if (bOrigin >= 0) setLocal(frame, bOrigin, fallB);
+			frame.pc++;
+			return;
+		}
+
+		ctx.recordBranch(site, BranchOutcome.BOTH);
+		VmState forked = state.copy();
+		Frame forkedFrame = forked.callStack.peek();
+		if (aOrigin >= 0) {
+			setLocal(forkedFrame, aOrigin, takenA);
+			setLocal(frame, aOrigin, fallA);
+		}
+		if (bOrigin >= 0) {
+			setLocal(forkedFrame, bOrigin, takenB);
+			setLocal(frame, bOrigin, fallB);
+		}
+		forkedFrame.pc = frame.indexOf(target);
+		worklist.add(forked);
+		frame.pc++;
+	}
+
+	@Nullable
+	private static ColdValue refineUnaryValue(int opcode, @Nonnull ColdValue a, boolean taken) {
+		if (opcode == Opcodes.IFNULL || opcode == Opcodes.IFNONNULL) {
+			boolean wantNull = (opcode == Opcodes.IFNULL) == taken;
+			if (wantNull) {
+				if (a instanceof ColdValue.ObjectRef || (a instanceof ColdValue.UnknownValue u && u.nonNull())) {
+					return null;
+				}
+				return new ColdValue.NullRef(a.provenance());
+			} else {
+				if (a instanceof ColdValue.NullRef) {
+					return null;
+				}
+				String knownType = a instanceof ColdValue.UnknownValue u ? u.knownType()
+						: (a instanceof ColdValue.ObjectRef r ? r.internalType() : null);
+				return a instanceof ColdValue.ObjectRef ? a
+						: new ColdValue.UnknownValue(ValueKind.REFERENCE, knownType, true, a.provenance());
+			}
+		}
+		IntDomain d = IntDomain.fromValue(a);
+		IntDomain refined = switch (opcode) {
+			case Opcodes.IFEQ -> taken ? d.refineEqual(0) : d.refineNotEqual(0);
+			case Opcodes.IFNE -> taken ? d.refineNotEqual(0) : d.refineEqual(0);
+			case Opcodes.IFLT -> taken ? d.refineLessThan(0) : d.refineGreaterOrEqual(0);
+			case Opcodes.IFGE -> taken ? d.refineGreaterOrEqual(0) : d.refineLessThan(0);
+			case Opcodes.IFGT -> taken ? d.refineGreaterThan(0) : d.refineLessOrEqual(0);
+			case Opcodes.IFLE -> taken ? d.refineLessOrEqual(0) : d.refineGreaterThan(0);
+			default -> d;
+		};
+		return refined == null ? null : ColdValue.ofIntDomain(refined, a.provenance());
+	}
+
+	@Nullable
+	private static ColdValue refineBinaryLeft(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, boolean taken) {
+		if (opcode == Opcodes.IF_ACMPEQ || opcode == Opcodes.IF_ACMPNE) {
+			if (b instanceof ColdValue.NullRef) {
+				int unaryOp = opcode == Opcodes.IF_ACMPEQ ? Opcodes.IFNULL : Opcodes.IFNONNULL;
+				return refineUnaryValue(unaryOp, a, taken);
+			}
+			return a;
+		}
+		IntDomain da = IntDomain.fromValue(a);
+		IntDomain db = IntDomain.fromValue(b);
+		int effectiveOp = taken ? opcode : invertBinaryIntJump(opcode);
+		IntDomain refined = refineIntAgainstDomain(da, db, effectiveOp);
+		return refined == null ? null : ColdValue.ofIntDomain(refined, a.provenance());
+	}
+
+	@Nullable
+	private static ColdValue refineBinaryRight(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, boolean taken) {
+		if (opcode == Opcodes.IF_ACMPEQ || opcode == Opcodes.IF_ACMPNE) {
+			if (a instanceof ColdValue.NullRef) {
+				int unaryOp = opcode == Opcodes.IF_ACMPEQ ? Opcodes.IFNULL : Opcodes.IFNONNULL;
+				return refineUnaryValue(unaryOp, b, taken);
+			}
+			return b;
+		}
+		IntDomain da = IntDomain.fromValue(a);
+		IntDomain db = IntDomain.fromValue(b);
+		int effectiveOp = taken ? opcode : invertBinaryIntJump(opcode);
+		int swappedOp = swapBinaryIntJump(effectiveOp);
+		IntDomain refined = refineIntAgainstDomain(db, da, swappedOp);
+		return refined == null ? null : ColdValue.ofIntDomain(refined, b.provenance());
+	}
+
+	@Nullable
+	private static IntDomain refineIntAgainstDomain(@Nonnull IntDomain left, @Nonnull IntDomain right, int opcode) {
+		Integer rightConst = right.asConstant();
+		return switch (opcode) {
+			case Opcodes.IF_ICMPEQ -> left.intersect(right);
+			case Opcodes.IF_ICMPNE -> rightConst != null ? left.refineNotEqual(rightConst) : left;
+			case Opcodes.IF_ICMPLT -> left.refineLessThan(right.max());
+			case Opcodes.IF_ICMPLE -> left.refineLessOrEqual(right.max());
+			case Opcodes.IF_ICMPGT -> left.refineGreaterThan(right.min());
+			case Opcodes.IF_ICMPGE -> left.refineGreaterOrEqual(right.min());
+			default -> left;
+		};
+	}
+
+	private static int invertBinaryIntJump(int opcode) {
+		return switch (opcode) {
+			case Opcodes.IF_ICMPEQ -> Opcodes.IF_ICMPNE;
+			case Opcodes.IF_ICMPNE -> Opcodes.IF_ICMPEQ;
+			case Opcodes.IF_ICMPLT -> Opcodes.IF_ICMPGE;
+			case Opcodes.IF_ICMPGE -> Opcodes.IF_ICMPLT;
+			case Opcodes.IF_ICMPGT -> Opcodes.IF_ICMPLE;
+			case Opcodes.IF_ICMPLE -> Opcodes.IF_ICMPGT;
+			default -> opcode;
+		};
+	}
+
+	private static int swapBinaryIntJump(int opcode) {
+		return switch (opcode) {
+			case Opcodes.IF_ICMPLT -> Opcodes.IF_ICMPGT;
+			case Opcodes.IF_ICMPLE -> Opcodes.IF_ICMPGE;
+			case Opcodes.IF_ICMPGT -> Opcodes.IF_ICMPLT;
+			case Opcodes.IF_ICMPGE -> Opcodes.IF_ICMPLE;
+			default -> opcode;
+		};
+	}
+
+	private void handleTableSwitch(
+			@Nonnull VmState state,
+			@Nonnull Frame frame,
+			@Nonnull InstructionSite site,
+			@Nonnull TableSwitchInsnNode ts,
+			@Nonnull ColdValue key,
+			@Nonnull ExecContext ctx,
+			@Nonnull ArrayDeque<VmState> worklist
+	) {
+		IntDomain d = IntDomain.fromValue(key);
+		Set<LabelNode> feasible = new LinkedHashSet<>();
+		for (int i = 0; i < ts.labels.size(); i++) {
+			if (d.contains(ts.min + i)) {
+				feasible.add(ts.labels.get(i));
+			}
+		}
+		if (d.min() < ts.min || d.max() > ts.max) {
+			feasible.add(ts.dflt);
+		}
+		if (feasible.isEmpty()) {
+			feasible.add(ts.dflt);
+		}
+		dispatchSwitchTargets(state, frame, site, feasible, ctx, worklist);
+	}
+
+	private void handleLookupSwitch(
+			@Nonnull VmState state,
+			@Nonnull Frame frame,
+			@Nonnull InstructionSite site,
+			@Nonnull LookupSwitchInsnNode ls,
+			@Nonnull ColdValue key,
+			@Nonnull ExecContext ctx,
+			@Nonnull ArrayDeque<VmState> worklist
+	) {
+		IntDomain d = IntDomain.fromValue(key);
+		Set<LabelNode> feasible = new LinkedHashSet<>();
+		Set<Integer> matchedKeys = new HashSet<>();
+		for (int i = 0; i < ls.keys.size(); i++) {
+			int k = ls.keys.get(i);
+			if (d.contains(k)) {
+				feasible.add(ls.labels.get(i));
+				matchedKeys.add(k);
+			}
+		}
+		boolean defaultPossible = true;
+		long span = (long) d.max() - d.min();
+		if (span >= 0 && span <= 256) {
+			defaultPossible = false;
+			for (int v = d.min(); v <= d.max(); v++) {
+				if (d.contains(v) && !matchedKeys.contains(v)) {
+					defaultPossible = true;
+					break;
+				}
+			}
+		}
+		if (defaultPossible || feasible.isEmpty()) {
+			feasible.add(ls.dflt);
+		}
+		dispatchSwitchTargets(state, frame, site, feasible, ctx, worklist);
+	}
+
+	private void dispatchSwitchTargets(
+			@Nonnull VmState state,
+			@Nonnull Frame frame,
+			@Nonnull InstructionSite site,
+			@Nonnull Set<LabelNode> targets,
+			@Nonnull ExecContext ctx,
+			@Nonnull ArrayDeque<VmState> worklist
+	) {
+		for (LabelNode target : targets) {
+			ctx.recordSwitchTarget(site, target);
+		}
+		if (targets.size() == 1) {
+			frame.pc = frame.indexOf(targets.iterator().next());
+			return;
+		}
+		int visits = ctx.branchVisits.merge(site, 1, Integer::sum);
+		if (visits > config.maxBranchVisits()) {
+			ctx.truncatedByBudget = true;
+			state.callStack.clear();
+			return;
+		}
 		boolean first = true;
-		for (LabelNode target : uniqueTargets) {
+		for (LabelNode target : targets) {
 			int targetPc = frame.indexOf(target);
 			if (first) {
 				frame.pc = targetPc;
@@ -934,8 +1315,18 @@ public final class ColdSpotVm {
 			@Nonnull InstructionSite site,
 			@Nonnull ColdValue value
 	) {
+		pushProduced(frame, ctx, site, value, -1);
+	}
+
+	private static void pushProduced(
+			@Nonnull Frame frame,
+			@Nonnull ExecContext ctx,
+			@Nonnull InstructionSite site,
+			@Nonnull ColdValue value,
+			int localOrigin
+	) {
 		ctx.recordProduced(site, value);
-		frame.push(value);
+		frame.push(value, localOrigin);
 	}
 
 	@Nonnull
@@ -1024,6 +1415,8 @@ public final class ColdSpotVm {
 			case Opcodes.IADD -> da.add(db);
 			case Opcodes.ISUB -> da.sub(db);
 			case Opcodes.IMUL -> da.mul(db);
+			case Opcodes.IDIV -> da.div(db);
+			case Opcodes.IREM -> da.rem(db);
 			case Opcodes.ISHL -> da.shl(db);
 			case Opcodes.ISHR -> da.shr(db);
 			case Opcodes.IUSHR -> da.ushr(db);
@@ -1083,6 +1476,8 @@ public final class ColdSpotVm {
 			case Opcodes.LADD -> da.add(db);
 			case Opcodes.LSUB -> da.sub(db);
 			case Opcodes.LMUL -> da.mul(db);
+			case Opcodes.LDIV -> da.div(db);
+			case Opcodes.LREM -> da.rem(db);
 			case Opcodes.LAND -> da.and(db);
 			case Opcodes.LOR -> da.or(db);
 			case Opcodes.LXOR -> da.xor(db);
@@ -1218,11 +1613,13 @@ public final class ColdSpotVm {
 		if (opcode == Opcodes.IFNULL) {
 			if (a instanceof ColdValue.NullRef) return Boolean.TRUE;
 			if (a instanceof ColdValue.ObjectRef) return Boolean.FALSE;
+			if (a instanceof ColdValue.UnknownValue u && u.nonNull()) return Boolean.FALSE;
 			return null;
 		}
 		if (opcode == Opcodes.IFNONNULL) {
 			if (a instanceof ColdValue.NullRef) return Boolean.FALSE;
 			if (a instanceof ColdValue.ObjectRef) return Boolean.TRUE;
+			if (a instanceof ColdValue.UnknownValue u && u.nonNull()) return Boolean.TRUE;
 			return null;
 		}
 		IntDomain d = IntDomain.fromValue(a);
@@ -1266,8 +1663,9 @@ public final class ColdSpotVm {
 		if (opcode == Opcodes.IF_ACMPEQ || opcode == Opcodes.IF_ACMPNE) {
 			boolean eq = opcode == Opcodes.IF_ACMPEQ;
 			if (a instanceof ColdValue.NullRef && b instanceof ColdValue.NullRef) return eq;
-			if ((a instanceof ColdValue.NullRef && b instanceof ColdValue.ObjectRef)
-					|| (a instanceof ColdValue.ObjectRef && b instanceof ColdValue.NullRef)) {
+			boolean aNonNull = a instanceof ColdValue.ObjectRef || (a instanceof ColdValue.UnknownValue u && u.nonNull());
+			boolean bNonNull = b instanceof ColdValue.ObjectRef || (b instanceof ColdValue.UnknownValue u && u.nonNull());
+			if ((a instanceof ColdValue.NullRef && bNonNull) || (aNonNull && b instanceof ColdValue.NullRef)) {
 				return !eq;
 			}
 			if (a instanceof ColdValue.ObjectRef oa && b instanceof ColdValue.ObjectRef ob) {
@@ -1381,13 +1779,41 @@ public final class ColdSpotVm {
 		}
 	}
 
+	@Nullable
+	private static ColdValue constantToColdValue(@Nonnull Object cst, @Nonnull ColdHeap heap) {
+		if (cst instanceof Integer i) {
+			return new ColdValue.ConcreteInt(i, Provenance.EMPTY);
+		}
+		if (cst instanceof Long l) {
+			return new ColdValue.ConcreteLong(l, Provenance.EMPTY);
+		}
+		if (cst instanceof Float f) {
+			return new ColdValue.ConcreteFloat(f, Provenance.EMPTY);
+		}
+		if (cst instanceof Double d) {
+			return new ColdValue.ConcreteDouble(d, Provenance.EMPTY);
+		}
+		if (cst instanceof String s) {
+			HeapObject.HeapString hs = heap.newString(s);
+			return new ColdValue.ObjectRef(hs.id(), "java/lang/String", Provenance.EMPTY);
+		}
+		return null;
+	}
+
 	private static final class ExecContext {
 		@Nullable
 		ColdValue returnValue;
+		@Nullable
+		ColdHeap currentHeap;
 		final Map<InstructionSite, ColdValue> producedValues = new HashMap<>();
+		final Map<InstructionSite, String> producedStrings = new HashMap<>();
+		final Set<InstructionSite> nonConstantStringSites = new HashSet<>();
 		final Map<InstructionSite, BranchOutcome> branchOutcomes = new HashMap<>();
+		final Map<InstructionSite, Set<LabelNode>> switchTargets = new HashMap<>();
 		final Set<InstructionSite> reachedSites = new LinkedHashSet<>();
 		final Set<InstructionSite> impureCallSites = new LinkedHashSet<>();
+		final Set<MethodKey> calledMethods = new LinkedHashSet<>();
+		final Map<MethodKey, ObservedCallArgs> observedCallArgs = new HashMap<>();
 		final Map<InstructionSite, Integer> branchVisits = new HashMap<>();
 		boolean truncatedByBudget;
 		int stepsExecuted;
@@ -1396,12 +1822,35 @@ public final class ColdSpotVm {
 			returnValue = returnValue == null ? value : ColdValue.join(returnValue, value);
 		}
 
+		void recordCallArgs(@Nonnull MethodKey key, @Nonnull ObservedCallArgs args) {
+			observedCallArgs.merge(key, args, ObservedCallArgs::join);
+		}
+
 		void recordProduced(@Nonnull InstructionSite site, @Nonnull ColdValue value) {
 			producedValues.merge(site, value, ColdValue::join);
+			if (currentHeap != null && value instanceof ColdValue.ObjectRef ref
+					&& currentHeap.getObject(ref.heapId()) instanceof HeapObject.HeapString hs) {
+				if (!nonConstantStringSites.contains(site)) {
+					String existing = producedStrings.get(site);
+					if (existing == null) {
+						producedStrings.put(site, hs.value());
+					} else if (!existing.equals(hs.value())) {
+						producedStrings.remove(site);
+						nonConstantStringSites.add(site);
+					}
+				}
+			} else {
+				producedStrings.remove(site);
+				nonConstantStringSites.add(site);
+			}
 		}
 
 		void recordBranch(@Nonnull InstructionSite site, @Nonnull BranchOutcome outcome) {
 			branchOutcomes.merge(site, outcome, BranchOutcome::merge);
+		}
+
+		void recordSwitchTarget(@Nonnull InstructionSite site, @Nonnull LabelNode target) {
+			switchTargets.computeIfAbsent(site, ignored -> new LinkedHashSet<>()).add(target);
 		}
 	}
 }

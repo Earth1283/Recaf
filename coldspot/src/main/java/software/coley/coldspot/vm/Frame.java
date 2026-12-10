@@ -24,6 +24,7 @@ final class Frame {
 	final MethodNode method;
 	final ColdValue[] locals;
 	final List<ColdValue> stack;
+	final List<Integer> stackLocalOrigins;
 	final Map<LabelNode, Integer> labelIndices;
 	final int heapWaterMark;
 	boolean hasSideEffects;
@@ -34,6 +35,7 @@ final class Frame {
 		this.method = method;
 		this.locals = locals;
 		this.stack = new ArrayList<>(Math.max(4, method.maxStack));
+		this.stackLocalOrigins = new ArrayList<>(Math.max(4, method.maxStack));
 		this.labelIndices = buildLabelIndex(method);
 		this.heapWaterMark = heapWaterMark;
 		this.hasSideEffects = false;
@@ -45,6 +47,7 @@ final class Frame {
 			@Nonnull MethodNode method,
 			@Nonnull ColdValue[] locals,
 			@Nonnull List<ColdValue> stack,
+			@Nonnull List<Integer> stackLocalOrigins,
 			@Nonnull Map<LabelNode, Integer> labelIndices,
 			int heapWaterMark,
 			boolean hasSideEffects,
@@ -54,6 +57,7 @@ final class Frame {
 		this.method = method;
 		this.locals = locals;
 		this.stack = stack;
+		this.stackLocalOrigins = stackLocalOrigins;
 		this.labelIndices = labelIndices;
 		this.heapWaterMark = heapWaterMark;
 		this.hasSideEffects = hasSideEffects;
@@ -67,6 +71,7 @@ final class Frame {
 				method,
 				Arrays.copyOf(locals, locals.length),
 				new ArrayList<>(stack),
+				new ArrayList<>(stackLocalOrigins),
 				labelIndices,
 				heapWaterMark,
 				hasSideEffects,
@@ -75,7 +80,12 @@ final class Frame {
 	}
 
 	void push(@Nonnull ColdValue value) {
+		push(value, -1);
+	}
+
+	void push(@Nonnull ColdValue value, int localOrigin) {
 		stack.add(value);
+		stackLocalOrigins.add(localOrigin);
 	}
 
 	@Nonnull
@@ -83,7 +93,32 @@ final class Frame {
 		if (stack.isEmpty()) {
 			return new ColdValue.UnknownValue(ValueKind.INT, null, Provenance.EMPTY);
 		}
-		return stack.remove(stack.size() - 1);
+		int last = stack.size() - 1;
+		stackLocalOrigins.remove(last);
+		return stack.remove(last);
+	}
+
+	int peekOrigin() {
+		if (stackLocalOrigins.isEmpty()) {
+			return -1;
+		}
+		return stackLocalOrigins.get(stackLocalOrigins.size() - 1);
+	}
+
+	int peekOrigin(int depthFromTop) {
+		int idx = stackLocalOrigins.size() - 1 - depthFromTop;
+		if (idx < 0 || idx >= stackLocalOrigins.size()) {
+			return -1;
+		}
+		return stackLocalOrigins.get(idx);
+	}
+
+	void invalidateLocalOrigin(int slot) {
+		for (int i = 0; i < stackLocalOrigins.size(); i++) {
+			if (stackLocalOrigins.get(i) == slot) {
+				stackLocalOrigins.set(i, -1);
+			}
+		}
 	}
 
 	@Nonnull

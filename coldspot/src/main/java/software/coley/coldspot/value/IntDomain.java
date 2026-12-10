@@ -20,20 +20,31 @@ public record IntDomain(int knownZeros, int knownOnes, int min, int max) {
 	 */
 	@Nonnull
 	public static IntDomain of(int knownZeros, int knownOnes, int min, int max) {
+		IntDomain result = tryOf(knownZeros, knownOnes, min, max);
+		return result != null ? result : TOP;
+	}
+
+	/**
+	 * Attempts to create a normalized {@link IntDomain}, returning {@code null} if the
+	 * constraints are unsatisfiable (empty domain).
+	 */
+	@Nullable
+	public static IntDomain tryOf(int knownZeros, int knownOnes, int min, int max) {
 		if (min > max) {
-			return TOP;
+			return null;
+		}
+		if ((knownZeros & knownOnes) != 0) {
+			return null;
 		}
 		if (min == max) {
+			if ((min & knownZeros) != 0 || (~min & knownOnes) != 0) {
+				return null;
+			}
 			return constant(min);
 		}
-		// Clear any conflicting bits defensively
-		int conflict = knownZeros & knownOnes;
-		if (conflict != 0) {
-			knownZeros &= ~conflict;
-			knownOnes &= ~conflict;
-		}
 		if ((knownZeros | knownOnes) == -1) {
-			return constant(knownOnes);
+			int c = knownOnes;
+			return (c >= min && c <= max) ? constant(c) : null;
 		}
 
 		// Known sign bit -> tighten signed interval
@@ -45,7 +56,13 @@ public record IntDomain(int knownZeros, int knownOnes, int min, int max) {
 			min = Math.max(min, knownOnes);
 		}
 
-		if (min >= max) {
+		if (min > max) {
+			return null;
+		}
+		if (min == max) {
+			if ((min & knownZeros) != 0 || (~min & knownOnes) != 0) {
+				return null;
+			}
 			return constant(min);
 		}
 
@@ -53,7 +70,7 @@ public record IntDomain(int knownZeros, int knownOnes, int min, int max) {
 		if (min >= 0) {
 			knownZeros |= 0x80000000;
 			if (max == 0) {
-				return constant(0);
+				return (knownOnes == 0) ? constant(0) : null;
 			}
 			int mask = (Integer.highestOneBit(max) << 1) - 1;
 			knownZeros |= ~mask;
@@ -61,8 +78,12 @@ public record IntDomain(int knownZeros, int knownOnes, int min, int max) {
 			knownOnes |= 0x80000000;
 		}
 
+		if ((knownZeros & knownOnes) != 0) {
+			return null;
+		}
 		if ((knownZeros | knownOnes) == -1) {
-			return constant(knownOnes);
+			int c = knownOnes;
+			return (c >= min && c <= max) ? constant(c) : null;
 		}
 		return new IntDomain(knownZeros, knownOnes, min, max);
 	}
@@ -90,6 +111,65 @@ public record IntDomain(int knownZeros, int knownOnes, int min, int max) {
 	@Nullable
 	public Integer asConstant() {
 		return min == max ? min : null;
+	}
+
+	public boolean contains(int value) {
+		return value >= min && value <= max && (value & knownZeros) == 0 && (~value & knownOnes) == 0;
+	}
+
+	@Nullable
+	public IntDomain intersect(@Nonnull IntDomain other) {
+		return tryOf(
+				knownZeros | other.knownZeros,
+				knownOnes | other.knownOnes,
+				Math.max(min, other.min),
+				Math.min(max, other.max)
+		);
+	}
+
+	@Nullable
+	public IntDomain refineEqual(int v) {
+		return contains(v) ? constant(v) : null;
+	}
+
+	@Nullable
+	public IntDomain refineNotEqual(int v) {
+		if (isConstant() && min == v) {
+			return null;
+		}
+		if (min == v) {
+			return tryOf(knownZeros, knownOnes, v + 1, max);
+		}
+		if (max == v) {
+			return tryOf(knownZeros, knownOnes, min, v - 1);
+		}
+		return this;
+	}
+
+	@Nullable
+	public IntDomain refineLessThan(int bound) {
+		if (bound == Integer.MIN_VALUE) {
+			return null;
+		}
+		return tryOf(knownZeros, knownOnes, min, Math.min(max, bound - 1));
+	}
+
+	@Nullable
+	public IntDomain refineLessOrEqual(int bound) {
+		return tryOf(knownZeros, knownOnes, min, Math.min(max, bound));
+	}
+
+	@Nullable
+	public IntDomain refineGreaterThan(int bound) {
+		if (bound == Integer.MAX_VALUE) {
+			return null;
+		}
+		return tryOf(knownZeros, knownOnes, Math.max(min, bound + 1), max);
+	}
+
+	@Nullable
+	public IntDomain refineGreaterOrEqual(int bound) {
+		return tryOf(knownZeros, knownOnes, Math.max(min, bound), max);
 	}
 
 	@Nonnull
@@ -252,6 +332,39 @@ public record IntDomain(int knownZeros, int knownOnes, int min, int max) {
 		int rMin = (lo >= Integer.MIN_VALUE && hi <= Integer.MAX_VALUE) ? (int) lo : Integer.MIN_VALUE;
 		int rMax = (lo >= Integer.MIN_VALUE && hi <= Integer.MAX_VALUE) ? (int) hi : Integer.MAX_VALUE;
 		return of(zeros, 0, rMin, rMax);
+	}
+
+	@Nonnull
+	public IntDomain div(@Nonnull IntDomain divisor) {
+		Integer dObj = divisor.asConstant();
+		if (dObj == null || dObj == 0) {
+			return TOP;
+		}
+		int d = dObj;
+		if (d > 0) {
+			return of(0, 0, min / d, max / d);
+		}
+		if (d != -1 || min > Integer.MIN_VALUE) {
+			return of(0, 0, max / d, min / d);
+		}
+		return TOP;
+	}
+
+	@Nonnull
+	public IntDomain rem(@Nonnull IntDomain divisor) {
+		Integer dObj = divisor.asConstant();
+		if (dObj == null || dObj == 0) {
+			return TOP;
+		}
+		long absD = Math.abs((long) dObj);
+		long maxRem = absD - 1L;
+		if (min >= 0) {
+			return of(0, 0, 0, (int) Math.min(max, maxRem));
+		}
+		if (max <= 0) {
+			return of(0, 0, (int) Math.max(min, -maxRem), 0);
+		}
+		return of(0, 0, (int) Math.max(Integer.MIN_VALUE, -maxRem), (int) Math.min(Integer.MAX_VALUE, maxRem));
 	}
 
 	@Nonnull

@@ -3,6 +3,7 @@ package software.coley.recaf.services.transform;
 import software.coley.recaf.services.deobfuscation.transform.generic.AlgebraicOpaquePredicateTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.BitwiseFoldingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.CallResultInliningTransformer;
+import software.coley.recaf.services.deobfuscation.transform.generic.ColdSpotSimplificationTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.DeadPrivateMethodRemovingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.InvokeDynamicInliningTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.DispatcherInliningTransformer;
@@ -76,6 +77,7 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(CallResultInliningTransformer.class.getName(), Map.of(
 					CallResultInliningTransformer.KEY_ALLOW_UNREACHABLE_UNSUPPORTED, true,
 					CallResultInliningTransformer.KEY_EVALUATE_CLASS_INITIALIZERS, true)),
+			new TransformationPreset.TransformerPreset(ColdSpotSimplificationTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(BitwiseFoldingTransformer.class.getName(), Map.of(
 					BitwiseFoldingTransformer.KEY_CONSTANT_FOLDING, true,
 					OpaqueConstantFoldingTransformer.KEY_INLINE_STRING_CTORS, true)),

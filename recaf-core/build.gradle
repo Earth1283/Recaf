@@ -10,6 +10,7 @@ apply plugin: 'java-library'
 apply plugin: 'java-test-fixtures'
 
 dependencies {
+    api(project(':coldspot'))
     api(libs.bundles.asm)
     api(libs.bundles.dex)
     api(libs.binary.resources)

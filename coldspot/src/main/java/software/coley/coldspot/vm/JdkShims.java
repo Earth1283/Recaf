@@ -10,8 +10,12 @@ import software.coley.coldspot.value.InstructionSite;
 import software.coley.coldspot.value.Provenance;
 import software.coley.coldspot.value.ValueKind;
 
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 /**
@@ -46,11 +50,21 @@ final class JdkShims {
 		return switch (owner) {
 			case "java/lang/Object" -> handleObject(name, desc, receiver, callProv);
 			case "java/lang/String" -> handleString(name, desc, receiver, args, heap, heapWaterMark, callProv);
-			case "java/lang/StringBuilder" -> handleStringBuilder(name, desc, receiver, args, heap, heapWaterMark, callProv);
+			case "java/lang/StringBuilder" -> handleStringBuilder(name, desc, receiver, args, heap, heapWaterMark, callProv, "java/lang/StringBuilder");
+			case "java/lang/StringBuffer" -> handleStringBuilder(name, desc, receiver, args, heap, heapWaterMark, callProv, "java/lang/StringBuffer");
 			case "java/lang/Math" -> handleMath(name, desc, args, callProv);
 			case "java/lang/Integer" -> handleInteger(name, desc, receiver, args, heap, callProv);
 			case "java/lang/Long" -> handleLong(name, desc, receiver, args, heap, callProv);
 			case "java/lang/Character" -> handleCharacter(name, desc, receiver, args, heap, callProv);
+			case "java/lang/Byte" -> handleByte(name, desc, receiver, args, heap, callProv);
+			case "java/lang/Short" -> handleShort(name, desc, receiver, args, heap, callProv);
+			case "java/lang/Boolean" -> handleBoolean(name, desc, receiver, args, heap, callProv);
+			case "java/lang/Float" -> handleFloat(name, desc, receiver, args, heap, callProv);
+			case "java/lang/Double" -> handleDouble(name, desc, receiver, args, heap, callProv);
+			case "java/nio/charset/Charset" -> handleCharset(name, desc, args, heap, callProv);
+			case "java/util/Base64" -> handleBase64(name, desc, heap, callProv);
+			case "java/util/Base64$Decoder" -> handleBase64Decoder(name, desc, receiver, args, heap, callProv);
+			case "java/util/Arrays" -> handleArrays(name, desc, args, heap, heapWaterMark, callProv);
 			case "java/lang/System" -> handleSystem(name, desc, args, heap, heapWaterMark);
 			default -> Optional.empty();
 		};
@@ -86,28 +100,64 @@ final class JdkShims {
 			boolean external = ref.heapId() < heapWaterMark;
 			if ("([C)V".equals(desc) && args.size() == 1 && args.get(0) instanceof ColdValue.ObjectRef arrRef
 					&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
-				char[] chars = new char[arr.length()];
-				for (int i = 0; i < arr.length(); i++) {
-					if (arr.elements()[i] instanceof ColdValue.ConcreteInt ci) {
-						chars[i] = (char) ci.value();
-					} else {
-						return Optional.of(new ShimResult(null, external));
-					}
+				char[] chars = extractCharArray(arr, 0, arr.length());
+				if (chars != null) {
+					heap.replaceObject(ref.heapId(), new HeapObject.HeapString(ref.heapId(), new String(chars)));
 				}
-				heap.replaceObject(ref.heapId(), new HeapObject.HeapString(ref.heapId(), new String(chars)));
+				return Optional.of(new ShimResult(null, external));
+			}
+			if ("([CII)V".equals(desc) && args.size() == 3
+					&& args.get(0) instanceof ColdValue.ObjectRef arrRef
+					&& args.get(1) instanceof ColdValue.ConcreteInt off
+					&& args.get(2) instanceof ColdValue.ConcreteInt count
+					&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
+				char[] chars = extractCharArray(arr, off.value(), count.value());
+				if (chars != null) {
+					heap.replaceObject(ref.heapId(), new HeapObject.HeapString(ref.heapId(), new String(chars)));
+				}
 				return Optional.of(new ShimResult(null, external));
 			}
 			if ("([B)V".equals(desc) && args.size() == 1 && args.get(0) instanceof ColdValue.ObjectRef arrRef
 					&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
-				byte[] bytes = new byte[arr.length()];
-				for (int i = 0; i < arr.length(); i++) {
-					if (arr.elements()[i] instanceof ColdValue.ConcreteInt ci) {
-						bytes[i] = (byte) ci.value();
-					} else {
-						return Optional.of(new ShimResult(null, external));
-					}
+				byte[] bytes = extractByteArray(arr, 0, arr.length());
+				if (bytes != null) {
+					heap.replaceObject(ref.heapId(), new HeapObject.HeapString(ref.heapId(), new String(bytes, StandardCharsets.UTF_8)));
 				}
-				heap.replaceObject(ref.heapId(), new HeapObject.HeapString(ref.heapId(), new String(bytes, StandardCharsets.UTF_8)));
+				return Optional.of(new ShimResult(null, external));
+			}
+			if ("([BII)V".equals(desc) && args.size() == 3
+					&& args.get(0) instanceof ColdValue.ObjectRef arrRef
+					&& args.get(1) instanceof ColdValue.ConcreteInt off
+					&& args.get(2) instanceof ColdValue.ConcreteInt count
+					&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
+				byte[] bytes = extractByteArray(arr, off.value(), count.value());
+				if (bytes != null) {
+					heap.replaceObject(ref.heapId(), new HeapObject.HeapString(ref.heapId(), new String(bytes, StandardCharsets.UTF_8)));
+				}
+				return Optional.of(new ShimResult(null, external));
+			}
+			if (("([BLjava/lang/String;)V".equals(desc) || "([BLjava/nio/charset/Charset;)V".equals(desc))
+					&& args.size() == 2
+					&& args.get(0) instanceof ColdValue.ObjectRef arrRef
+					&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
+				byte[] bytes = extractByteArray(arr, 0, arr.length());
+				Charset cs = resolveCharset(args.get(1), heap);
+				if (bytes != null && cs != null) {
+					heap.replaceObject(ref.heapId(), new HeapObject.HeapString(ref.heapId(), new String(bytes, cs)));
+				}
+				return Optional.of(new ShimResult(null, external));
+			}
+			if (("([BIILjava/lang/String;)V".equals(desc) || "([BIILjava/nio/charset/Charset;)V".equals(desc))
+					&& args.size() == 4
+					&& args.get(0) instanceof ColdValue.ObjectRef arrRef
+					&& args.get(1) instanceof ColdValue.ConcreteInt off
+					&& args.get(2) instanceof ColdValue.ConcreteInt count
+					&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
+				byte[] bytes = extractByteArray(arr, off.value(), count.value());
+				Charset cs = resolveCharset(args.get(3), heap);
+				if (bytes != null && cs != null) {
+					heap.replaceObject(ref.heapId(), new HeapObject.HeapString(ref.heapId(), new String(bytes, cs)));
+				}
 				return Optional.of(new ShimResult(null, external));
 			}
 			if ("(Ljava/lang/String;)V".equals(desc) && args.size() == 1) {
@@ -199,11 +249,54 @@ final class JdkShims {
 			}
 			case "getBytes()[B" -> {
 				byte[] bytes = str.getBytes(StandardCharsets.UTF_8);
-				HeapObject.HeapArray arr = heap.newArray("B", bytes.length);
-				for (int i = 0; i < bytes.length; i++) {
-					arr.elements()[i] = new ColdValue.ConcreteInt(bytes[i], callProv);
+				yield Optional.of(new ShimResult(newByteArrayRef(heap, bytes, callProv)));
+			}
+			case "getBytes(Ljava/lang/String;)[B", "getBytes(Ljava/nio/charset/Charset;)[B" -> {
+				Charset cs = resolveCharset(args.get(0), heap);
+				if (cs != null) {
+					yield Optional.of(new ShimResult(newByteArrayRef(heap, str.getBytes(cs), callProv)));
 				}
-				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(arr.id(), "[B", callProv)));
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "[B", callProv)));
+			}
+			case "toUpperCase()Ljava/lang/String;" -> {
+				HeapObject.HeapString res = heap.newString(str.toUpperCase(Locale.ROOT));
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(res.id(), "java/lang/String", callProv)));
+			}
+			case "toLowerCase()Ljava/lang/String;" -> {
+				HeapObject.HeapString res = heap.newString(str.toLowerCase(Locale.ROOT));
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(res.id(), "java/lang/String", callProv)));
+			}
+			case "trim()Ljava/lang/String;" -> {
+				HeapObject.HeapString res = heap.newString(str.trim());
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(res.id(), "java/lang/String", callProv)));
+			}
+			case "intern()Ljava/lang/String;" -> {
+				HeapObject.HeapString res = heap.newString(str);
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(res.id(), "java/lang/String", callProv)));
+			}
+			case "contains(Ljava/lang/CharSequence;)Z" -> {
+				String other = resolveString(args.get(0), heap);
+				if (other != null) {
+					yield Optional.of(new ShimResult(new ColdValue.ConcreteInt(str.contains(other) ? 1 : 0, callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			}
+			case "equalsIgnoreCase(Ljava/lang/String;)Z" -> {
+				if (args.get(0) instanceof ColdValue.NullRef) {
+					yield Optional.of(new ShimResult(new ColdValue.ConcreteInt(0, callProv)));
+				}
+				String other = resolveString(args.get(0), heap);
+				if (other != null) {
+					yield Optional.of(new ShimResult(new ColdValue.ConcreteInt(str.equalsIgnoreCase(other) ? 1 : 0, callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			}
+			case "repeat(I)Ljava/lang/String;" -> {
+				if (args.get(0) instanceof ColdValue.ConcreteInt count && count.value() >= 0 && count.value() <= 10_000) {
+					HeapObject.HeapString res = heap.newString(str.repeat(count.value()));
+					yield Optional.of(new ShimResult(new ColdValue.ObjectRef(res.id(), "java/lang/String", callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "java/lang/String", callProv)));
 			}
 			case "indexOf(I)I" -> {
 				if (args.get(0) instanceof ColdValue.ConcreteInt ch) {
@@ -251,7 +344,8 @@ final class JdkShims {
 			@Nonnull List<ColdValue> args,
 			@Nonnull ColdHeap heap,
 			int heapWaterMark,
-			@Nonnull Provenance callProv
+			@Nonnull Provenance callProv,
+			@Nonnull String internalType
 	) {
 		if (!(receiver instanceof ColdValue.ObjectRef ref)) {
 			return Optional.empty();
@@ -284,7 +378,7 @@ final class JdkShims {
 			} else {
 				sb.markUnknown();
 			}
-			return Optional.of(new ShimResult(new ColdValue.ObjectRef(ref.heapId(), "java/lang/StringBuilder", callProv), external));
+			return Optional.of(new ShimResult(new ColdValue.ObjectRef(ref.heapId(), internalType, callProv), external));
 		}
 
 		return switch (name + desc) {
@@ -301,11 +395,11 @@ final class JdkShims {
 				}
 				yield Optional.of(new ShimResult(new ColdValue.ConcreteInt(sb.buffer().length(), callProv)));
 			}
-			case "reverse()Ljava/lang/StringBuilder;" -> {
+			case "reverse()Ljava/lang/StringBuilder;", "reverse()Ljava/lang/StringBuffer;" -> {
 				if (!sb.isUnknown()) {
 					sb.buffer().reverse();
 				}
-				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(ref.heapId(), "java/lang/StringBuilder", callProv), external));
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(ref.heapId(), internalType, callProv), external));
 			}
 			default -> Optional.empty();
 		};
@@ -378,6 +472,30 @@ final class JdkShims {
 				}
 				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
 			}
+			case "parseInt(Ljava/lang/String;I)I" -> {
+				String s = resolveString(args.get(0), heap);
+				if (s != null && args.get(1) instanceof ColdValue.ConcreteInt radix) {
+					try {
+						yield Optional.of(new ShimResult(new ColdValue.ConcreteInt(Integer.parseInt(s, radix.value()), callProv)));
+					} catch (IllegalArgumentException ignored) {
+					}
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			}
+			case "toString(I)Ljava/lang/String;" -> {
+				if (args.get(0) instanceof ColdValue.ConcreteInt i) {
+					HeapObject.HeapString str = heap.newString(Integer.toString(i.value()));
+					yield Optional.of(new ShimResult(new ColdValue.ObjectRef(str.id(), "java/lang/String", callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "java/lang/String", callProv)));
+			}
+			case "toString(II)Ljava/lang/String;" -> {
+				if (args.get(0) instanceof ColdValue.ConcreteInt i && args.get(1) instanceof ColdValue.ConcreteInt radix) {
+					HeapObject.HeapString str = heap.newString(Integer.toString(i.value(), radix.value()));
+					yield Optional.of(new ShimResult(new ColdValue.ObjectRef(str.id(), "java/lang/String", callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "java/lang/String", callProv)));
+			}
 			case "toHexString(I)Ljava/lang/String;" -> {
 				if (args.get(0) instanceof ColdValue.ConcreteInt i) {
 					HeapObject.HeapString str = heap.newString(Integer.toHexString(i.value()));
@@ -396,6 +514,18 @@ final class JdkShims {
 					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
 			case "bitCount(I)I" -> args.get(0) instanceof ColdValue.ConcreteInt i
 					? Optional.of(new ShimResult(new ColdValue.ConcreteInt(Integer.bitCount(i.value()), callProv)))
+					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			case "numberOfLeadingZeros(I)I" -> args.get(0) instanceof ColdValue.ConcreteInt i
+					? Optional.of(new ShimResult(new ColdValue.ConcreteInt(Integer.numberOfLeadingZeros(i.value()), callProv)))
+					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			case "numberOfTrailingZeros(I)I" -> args.get(0) instanceof ColdValue.ConcreteInt i
+					? Optional.of(new ShimResult(new ColdValue.ConcreteInt(Integer.numberOfTrailingZeros(i.value()), callProv)))
+					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			case "highestOneBit(I)I" -> args.get(0) instanceof ColdValue.ConcreteInt i
+					? Optional.of(new ShimResult(new ColdValue.ConcreteInt(Integer.highestOneBit(i.value()), callProv)))
+					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			case "lowestOneBit(I)I" -> args.get(0) instanceof ColdValue.ConcreteInt i
+					? Optional.of(new ShimResult(new ColdValue.ConcreteInt(Integer.lowestOneBit(i.value()), callProv)))
 					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
 			default -> Optional.empty();
 		};
@@ -422,6 +552,40 @@ final class JdkShims {
 				}
 				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.LONG, null, callProv)));
 			}
+			case "parseLong(Ljava/lang/String;)J" -> {
+				String s = resolveString(args.get(0), heap);
+				if (s != null) {
+					try {
+						yield Optional.of(new ShimResult(new ColdValue.ConcreteLong(Long.parseLong(s), callProv)));
+					} catch (NumberFormatException ignored) {
+					}
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.LONG, null, callProv)));
+			}
+			case "parseLong(Ljava/lang/String;I)J" -> {
+				String s = resolveString(args.get(0), heap);
+				if (s != null && args.get(1) instanceof ColdValue.ConcreteInt radix) {
+					try {
+						yield Optional.of(new ShimResult(new ColdValue.ConcreteLong(Long.parseLong(s, radix.value()), callProv)));
+					} catch (IllegalArgumentException ignored) {
+					}
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.LONG, null, callProv)));
+			}
+			case "toString(J)Ljava/lang/String;" -> {
+				if (args.get(0) instanceof ColdValue.ConcreteLong l) {
+					HeapObject.HeapString str = heap.newString(Long.toString(l.value()));
+					yield Optional.of(new ShimResult(new ColdValue.ObjectRef(str.id(), "java/lang/String", callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "java/lang/String", callProv)));
+			}
+			case "toHexString(J)Ljava/lang/String;" -> {
+				if (args.get(0) instanceof ColdValue.ConcreteLong l) {
+					HeapObject.HeapString str = heap.newString(Long.toHexString(l.value()));
+					yield Optional.of(new ShimResult(new ColdValue.ObjectRef(str.id(), "java/lang/String", callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "java/lang/String", callProv)));
+			}
 			case "reverseBytes(J)J" -> args.get(0) instanceof ColdValue.ConcreteLong l
 					? Optional.of(new ShimResult(new ColdValue.ConcreteLong(Long.reverseBytes(l.value()), callProv)))
 					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.LONG, null, callProv)));
@@ -433,6 +597,12 @@ final class JdkShims {
 					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.LONG, null, callProv)));
 			case "bitCount(J)I" -> args.get(0) instanceof ColdValue.ConcreteLong l
 					? Optional.of(new ShimResult(new ColdValue.ConcreteInt(Long.bitCount(l.value()), callProv)))
+					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			case "numberOfLeadingZeros(J)I" -> args.get(0) instanceof ColdValue.ConcreteLong l
+					? Optional.of(new ShimResult(new ColdValue.ConcreteInt(Long.numberOfLeadingZeros(l.value()), callProv)))
+					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			case "numberOfTrailingZeros(J)I" -> args.get(0) instanceof ColdValue.ConcreteLong l
+					? Optional.of(new ShimResult(new ColdValue.ConcreteInt(Long.numberOfTrailingZeros(l.value()), callProv)))
 					: Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
 			default -> Optional.empty();
 		};
@@ -461,6 +631,301 @@ final class JdkShims {
 			}
 			default -> Optional.empty();
 		};
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleByte(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nullable ColdValue receiver,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap heap,
+			@Nonnull Provenance callProv
+	) {
+		return switch (name + desc) {
+			case "valueOf(B)Ljava/lang/Byte;" -> {
+				HeapObject.HeapInstance box = heap.newInstance("java/lang/Byte");
+				box.putField("value", "B", args.get(0));
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(box.id(), "java/lang/Byte", callProv)));
+			}
+			case "byteValue()B" -> {
+				if (receiver instanceof ColdValue.ObjectRef ref && heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance box) {
+					yield Optional.of(new ShimResult(box.getField("value", "B").withProvenance(callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			}
+			default -> Optional.empty();
+		};
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleShort(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nullable ColdValue receiver,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap heap,
+			@Nonnull Provenance callProv
+	) {
+		return switch (name + desc) {
+			case "valueOf(S)Ljava/lang/Short;" -> {
+				HeapObject.HeapInstance box = heap.newInstance("java/lang/Short");
+				box.putField("value", "S", args.get(0));
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(box.id(), "java/lang/Short", callProv)));
+			}
+			case "shortValue()S" -> {
+				if (receiver instanceof ColdValue.ObjectRef ref && heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance box) {
+					yield Optional.of(new ShimResult(box.getField("value", "S").withProvenance(callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			}
+			default -> Optional.empty();
+		};
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleBoolean(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nullable ColdValue receiver,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap heap,
+			@Nonnull Provenance callProv
+	) {
+		return switch (name + desc) {
+			case "valueOf(Z)Ljava/lang/Boolean;" -> {
+				HeapObject.HeapInstance box = heap.newInstance("java/lang/Boolean");
+				box.putField("value", "Z", args.get(0));
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(box.id(), "java/lang/Boolean", callProv)));
+			}
+			case "booleanValue()Z" -> {
+				if (receiver instanceof ColdValue.ObjectRef ref && heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance box) {
+					yield Optional.of(new ShimResult(box.getField("value", "Z").withProvenance(callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.INT, null, callProv)));
+			}
+			default -> Optional.empty();
+		};
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleFloat(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nullable ColdValue receiver,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap heap,
+			@Nonnull Provenance callProv
+	) {
+		return switch (name + desc) {
+			case "valueOf(F)Ljava/lang/Float;" -> {
+				HeapObject.HeapInstance box = heap.newInstance("java/lang/Float");
+				box.putField("value", "F", args.get(0));
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(box.id(), "java/lang/Float", callProv)));
+			}
+			case "floatValue()F" -> {
+				if (receiver instanceof ColdValue.ObjectRef ref && heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance box) {
+					yield Optional.of(new ShimResult(box.getField("value", "F").withProvenance(callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.FLOAT, null, callProv)));
+			}
+			default -> Optional.empty();
+		};
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleDouble(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nullable ColdValue receiver,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap heap,
+			@Nonnull Provenance callProv
+	) {
+		return switch (name + desc) {
+			case "valueOf(D)Ljava/lang/Double;" -> {
+				HeapObject.HeapInstance box = heap.newInstance("java/lang/Double");
+				box.putField("value", "D", args.get(0));
+				yield Optional.of(new ShimResult(new ColdValue.ObjectRef(box.id(), "java/lang/Double", callProv)));
+			}
+			case "doubleValue()D" -> {
+				if (receiver instanceof ColdValue.ObjectRef ref && heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance box) {
+					yield Optional.of(new ShimResult(box.getField("value", "D").withProvenance(callProv)));
+				}
+				yield Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.DOUBLE, null, callProv)));
+			}
+			default -> Optional.empty();
+		};
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleCharset(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap heap,
+			@Nonnull Provenance callProv
+	) {
+		if ("forName".equals(name) && "(Ljava/lang/String;)Ljava/nio/charset/Charset;".equals(desc) && args.size() == 1) {
+			String csName = resolveString(args.get(0), heap);
+			if (csName != null) {
+				try {
+					Charset cs = Charset.forName(csName);
+					HeapObject.HeapInstance inst = heap.newInstance("java/nio/charset/Charset");
+					HeapObject.HeapString canonical = heap.newString(cs.name());
+					inst.putField("name", "Ljava/lang/String;", new ColdValue.ObjectRef(canonical.id(), "java/lang/String", callProv));
+					return Optional.of(new ShimResult(new ColdValue.ObjectRef(inst.id(), "java/nio/charset/Charset", callProv)));
+				} catch (IllegalArgumentException ignored) {
+				}
+			}
+			return Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "java/nio/charset/Charset", callProv)));
+		}
+		return Optional.empty();
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleBase64(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nonnull ColdHeap heap,
+			@Nonnull Provenance callProv
+	) {
+		if (!"()Ljava/util/Base64$Decoder;".equals(desc)) {
+			return Optional.empty();
+		}
+		int mode = switch (name) {
+			case "getDecoder" -> 0;
+			case "getUrlDecoder" -> 1;
+			case "getMimeDecoder" -> 2;
+			default -> -1;
+		};
+		if (mode < 0) {
+			return Optional.empty();
+		}
+		HeapObject.HeapInstance decoder = heap.newInstance("java/util/Base64$Decoder");
+		decoder.putField("mode", "I", new ColdValue.ConcreteInt(mode, callProv));
+		return Optional.of(new ShimResult(new ColdValue.ObjectRef(decoder.id(), "java/util/Base64$Decoder", callProv)));
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleBase64Decoder(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nullable ColdValue receiver,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap heap,
+			@Nonnull Provenance callProv
+	) {
+		if (!"decode".equals(name) || args.size() != 1) {
+			return Optional.empty();
+		}
+		int mode = 0;
+		if (receiver instanceof ColdValue.ObjectRef ref
+				&& heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance inst
+				&& inst.getField("mode", "I") instanceof ColdValue.ConcreteInt ci) {
+			mode = ci.value();
+		}
+		Base64.Decoder decoder = switch (mode) {
+			case 1 -> Base64.getUrlDecoder();
+			case 2 -> Base64.getMimeDecoder();
+			default -> Base64.getDecoder();
+		};
+		if ("(Ljava/lang/String;)[B".equals(desc)) {
+			String s = resolveString(args.get(0), heap);
+			if (s != null) {
+				try {
+					return Optional.of(new ShimResult(newByteArrayRef(heap, decoder.decode(s), callProv)));
+				} catch (IllegalArgumentException ignored) {
+				}
+			}
+			return Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "[B", callProv)));
+		}
+		if ("([B)[B".equals(desc)) {
+			if (args.get(0) instanceof ColdValue.ObjectRef arrRef
+					&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
+				byte[] bytes = extractByteArray(arr, 0, arr.length());
+				if (bytes != null) {
+					try {
+						return Optional.of(new ShimResult(newByteArrayRef(heap, decoder.decode(bytes), callProv)));
+					} catch (IllegalArgumentException ignored) {
+					}
+				}
+			}
+			return Optional.of(new ShimResult(new ColdValue.UnknownValue(ValueKind.REFERENCE, "[B", callProv)));
+		}
+		return Optional.empty();
+	}
+
+	@Nonnull
+	private static Optional<ShimResult> handleArrays(
+			@Nonnull String name,
+			@Nonnull String desc,
+			@Nonnull List<ColdValue> args,
+			@Nonnull ColdHeap heap,
+			int heapWaterMark,
+			@Nonnull Provenance callProv
+	) {
+		if ("copyOf".equals(name) && args.size() == 2 && args.get(1) instanceof ColdValue.ConcreteInt newLen
+				&& newLen.value() >= 0 && newLen.value() <= 1_000_000
+				&& args.get(0) instanceof ColdValue.ObjectRef arrRef
+				&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
+			if ("([BI)[B".equals(desc)) {
+				byte[] src = extractByteArray(arr, 0, arr.length());
+				if (src != null) {
+					return Optional.of(new ShimResult(newByteArrayRef(heap, Arrays.copyOf(src, newLen.value()), callProv)));
+				}
+			} else if ("([CI)[C".equals(desc)) {
+				char[] src = extractCharArray(arr, 0, arr.length());
+				if (src != null) {
+					return Optional.of(new ShimResult(newCharArrayRef(heap, Arrays.copyOf(src, newLen.value()), callProv)));
+				}
+			} else if ("([II)[I".equals(desc)) {
+				int[] src = extractIntArray(arr, 0, arr.length());
+				if (src != null) {
+					return Optional.of(new ShimResult(newIntArrayRef(heap, Arrays.copyOf(src, newLen.value()), callProv)));
+				}
+			}
+		}
+		if ("copyOfRange".equals(name) && args.size() == 3
+				&& args.get(1) instanceof ColdValue.ConcreteInt from
+				&& args.get(2) instanceof ColdValue.ConcreteInt to
+				&& from.value() >= 0 && to.value() >= from.value() && (to.value() - from.value()) <= 1_000_000
+				&& args.get(0) instanceof ColdValue.ObjectRef arrRef
+				&& heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr
+				&& from.value() <= arr.length()) {
+			if ("([BII)[B".equals(desc)) {
+				byte[] src = extractByteArray(arr, 0, arr.length());
+				if (src != null) {
+					return Optional.of(new ShimResult(newByteArrayRef(heap, Arrays.copyOfRange(src, from.value(), to.value()), callProv)));
+				}
+			} else if ("([CII)[C".equals(desc)) {
+				char[] src = extractCharArray(arr, 0, arr.length());
+				if (src != null) {
+					return Optional.of(new ShimResult(newCharArrayRef(heap, Arrays.copyOfRange(src, from.value(), to.value()), callProv)));
+				}
+			} else if ("([III)[I".equals(desc)) {
+				int[] src = extractIntArray(arr, 0, arr.length());
+				if (src != null) {
+					return Optional.of(new ShimResult(newIntArrayRef(heap, Arrays.copyOfRange(src, from.value(), to.value()), callProv)));
+				}
+			}
+		}
+		if ("fill".equals(name) && args.size() == 2 && ("([BB)V".equals(desc) || "([CC)V".equals(desc) || "([II)V".equals(desc))) {
+			boolean mutatedExternal = false;
+			if (args.get(0) instanceof ColdValue.ObjectRef arrRef) {
+				mutatedExternal = arrRef.heapId() < heapWaterMark;
+				if (heap.getObject(arrRef.heapId()) instanceof HeapObject.HeapArray arr) {
+					ColdValue fillVal = args.get(1);
+					for (int i = 0; i < arr.length(); i++) {
+						arr.elements()[i] = fillVal;
+					}
+				}
+			} else {
+				mutatedExternal = true;
+			}
+			return Optional.of(new ShimResult(null, mutatedExternal));
+		}
+		return Optional.empty();
 	}
 
 	@Nonnull
@@ -501,6 +966,99 @@ final class JdkShims {
 			return hs.value();
 		}
 		return null;
+	}
+
+	@Nullable
+	private static Charset resolveCharset(@Nonnull ColdValue value, @Nonnull ColdHeap heap) {
+		String name = resolveString(value, heap);
+		if (name == null && value instanceof ColdValue.ObjectRef ref
+				&& heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance inst
+				&& "java/nio/charset/Charset".equals(inst.internalType())) {
+			name = resolveString(inst.getField("name", "Ljava/lang/String;"), heap);
+		}
+		if (name == null) {
+			return null;
+		}
+		try {
+			return Charset.forName(name);
+		} catch (IllegalArgumentException ignored) {
+			return null;
+		}
+	}
+
+	@Nullable
+	private static char[] extractCharArray(@Nonnull HeapObject.HeapArray arr, int offset, int count) {
+		if (offset < 0 || count < 0 || offset + count > arr.length()) {
+			return null;
+		}
+		char[] chars = new char[count];
+		for (int i = 0; i < count; i++) {
+			if (arr.elements()[offset + i] instanceof ColdValue.ConcreteInt ci) {
+				chars[i] = (char) ci.value();
+			} else {
+				return null;
+			}
+		}
+		return chars;
+	}
+
+	@Nullable
+	private static byte[] extractByteArray(@Nonnull HeapObject.HeapArray arr, int offset, int count) {
+		if (offset < 0 || count < 0 || offset + count > arr.length()) {
+			return null;
+		}
+		byte[] bytes = new byte[count];
+		for (int i = 0; i < count; i++) {
+			if (arr.elements()[offset + i] instanceof ColdValue.ConcreteInt ci) {
+				bytes[i] = (byte) ci.value();
+			} else {
+				return null;
+			}
+		}
+		return bytes;
+	}
+
+	@Nullable
+	private static int[] extractIntArray(@Nonnull HeapObject.HeapArray arr, int offset, int count) {
+		if (offset < 0 || count < 0 || offset + count > arr.length()) {
+			return null;
+		}
+		int[] ints = new int[count];
+		for (int i = 0; i < count; i++) {
+			if (arr.elements()[offset + i] instanceof ColdValue.ConcreteInt ci) {
+				ints[i] = ci.value();
+			} else {
+				return null;
+			}
+		}
+		return ints;
+	}
+
+	@Nonnull
+	private static ColdValue.ObjectRef newByteArrayRef(@Nonnull ColdHeap heap, @Nonnull byte[] bytes, @Nonnull Provenance prov) {
+		HeapObject.HeapArray arr = heap.newArray("B", bytes.length);
+		for (int i = 0; i < bytes.length; i++) {
+			arr.elements()[i] = new ColdValue.ConcreteInt(bytes[i], prov);
+		}
+		return new ColdValue.ObjectRef(arr.id(), "[B", prov);
+	}
+
+	@Nonnull
+	private static ColdValue.ObjectRef newCharArrayRef(@Nonnull ColdHeap heap, @Nonnull char[] chars, @Nonnull Provenance prov) {
+		HeapObject.HeapArray arr = heap.newArray("C", chars.length);
+		for (int i = 0; i < chars.length; i++) {
+			arr.elements()[i] = new ColdValue.ConcreteInt(chars[i], prov);
+		}
+		return new ColdValue.ObjectRef(arr.id(), "[C", prov);
+	}
+
+	@Nonnull
+	private static ColdValue.ObjectRef newIntArrayRef(@Nonnull ColdHeap heap, @Nonnull int[] ints, @Nonnull Provenance prov) {
+		HeapObject.HeapArray arr = heap.newArray("I", ints.length);
+		for (int i = 0; i < ints.length; i++) {
+			arr.elements()[i] = new ColdValue.ConcreteInt(ints[i], prov);
+		}
+		return new ColdValue.ObjectRef(arr.id(), "[I", prov);
 	}
 
 	@Nullable

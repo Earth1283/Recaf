@@ -117,14 +117,25 @@ public sealed interface ColdValue permits
 		if (a instanceof ObjectRef oa && b instanceof ObjectRef ob && oa.heapId() == ob.heapId()) {
 			return new ObjectRef(oa.heapId(), oa.internalType(), merged);
 		}
+		boolean bothNonNull = a.kind() == ValueKind.REFERENCE && isGuaranteedNonNull(a) && isGuaranteedNonNull(b);
 		String commonType = null;
 		if (a instanceof ObjectRef oa && b instanceof ObjectRef ob && Objects.equals(oa.internalType(), ob.internalType())) {
 			commonType = oa.internalType();
 		} else if (a instanceof UnknownValue ua && b instanceof UnknownValue ub
 				&& Objects.equals(ua.knownType(), ub.knownType())) {
 			commonType = ua.knownType();
+		} else if (a instanceof ObjectRef oa && b instanceof UnknownValue ub
+				&& Objects.equals(oa.internalType(), ub.knownType())) {
+			commonType = oa.internalType();
+		} else if (a instanceof UnknownValue ua && b instanceof ObjectRef ob
+				&& Objects.equals(ua.knownType(), ob.internalType())) {
+			commonType = ob.internalType();
 		}
-		return new UnknownValue(a.kind(), commonType, merged);
+		return new UnknownValue(a.kind(), commonType, bothNonNull, merged);
+	}
+
+	private static boolean isGuaranteedNonNull(@Nonnull ColdValue value) {
+		return value instanceof ObjectRef || (value instanceof UnknownValue u && u.nonNull());
 	}
 
 	/**
@@ -276,11 +287,20 @@ public sealed interface ColdValue permits
 	/**
 	 * Top/unknown value in the abstract lattice.
 	 */
-	record UnknownValue(@Nonnull ValueKind kind, @Nullable String knownType, @Nonnull Provenance provenance) implements ColdValue {
+	record UnknownValue(
+			@Nonnull ValueKind kind,
+			@Nullable String knownType,
+			boolean nonNull,
+			@Nonnull Provenance provenance
+	) implements ColdValue {
+		public UnknownValue(@Nonnull ValueKind kind, @Nullable String knownType, @Nonnull Provenance provenance) {
+			this(kind, knownType, false, provenance);
+		}
+
 		@Nonnull
 		@Override
 		public ColdValue withProvenance(@Nonnull Provenance provenance) {
-			return new UnknownValue(kind, knownType, provenance);
+			return new UnknownValue(kind, knownType, nonNull, provenance);
 		}
 	}
 }
