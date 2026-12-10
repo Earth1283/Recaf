@@ -15,12 +15,14 @@ import software.coley.recaf.services.ServiceConfig;
 @ApplicationScoped
 public class PluginSemanticConfig extends BasicConfigContainer implements ServiceConfig {
 	private final ObservableBoolean skipShadedLibraries = new ObservableBoolean(true);
+	private final ObservableBoolean useColdSpotResolution = new ObservableBoolean(true);
 
 	@Inject
 	public PluginSemanticConfig() {
 		super(ConfigGroups.SERVICE_ANALYSIS, PluginSemanticService.SERVICE_ID + CONFIG_SUFFIX);
 
 		addValue(new BasicConfigValue<>("skip-shaded-libraries", boolean.class, skipShadedLibraries));
+		addValue(new BasicConfigValue<>("use-coldspot-resolution", boolean.class, useColdSpotResolution));
 	}
 
 	/**
@@ -32,5 +34,13 @@ public class PluginSemanticConfig extends BasicConfigContainer implements Servic
 	@Nonnull
 	public ObservableBoolean getSkipShadedLibraries() {
 		return skipShadedLibraries;
+	}
+
+	/**
+	 * @return {@code true} to lazily evaluate non-constant string arguments and returns using ColdSpot when indexing.
+	 */
+	@Nonnull
+	public ObservableBoolean getUseColdSpotResolution() {
+		return useColdSpotResolution;
 	}
 }

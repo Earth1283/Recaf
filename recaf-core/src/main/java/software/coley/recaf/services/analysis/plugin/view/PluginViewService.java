@@ -178,6 +178,7 @@ public class PluginViewService implements Service {
 	}
 
 	private void onWorkspaceClosed(@Nonnull Workspace workspace) {
+		semanticService.setClassOverlay(workspace, null);
 		synchronized (this) {
 			if (state != null && state.workspace == workspace) {
 				cancel(state);
@@ -256,6 +257,7 @@ public class PluginViewService implements Service {
 			return;
 		}
 		cancel(current);
+		semanticService.setClassOverlay(current.workspace, null);
 		DeobfuscatedView view;
 		synchronized (this) {
 			view = current.view;
@@ -379,6 +381,7 @@ public class PluginViewService implements Service {
 					if (current.view == view)
 						current.phase = DeobfuscationStatus.Phase.READY;
 				}
+				semanticService.setClassOverlay(current.workspace, view::transformedFor);
 			}
 			notifyStatus(current.workspace);
 		});

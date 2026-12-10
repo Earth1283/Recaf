@@ -7,16 +7,25 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.Test;
 import software.coley.recaf.info.FileInfo;
+import software.coley.recaf.info.builder.JvmClassInfoBuilder;
 import software.coley.recaf.services.analysis.plugin.MinecraftPluginMappingListener;
 import software.coley.recaf.services.analysis.plugin.semantic.NameTarget.ClassTarget;
 import software.coley.recaf.services.analysis.plugin.semantic.NameTarget.FieldTarget;
 import software.coley.recaf.services.analysis.plugin.semantic.NameTarget.MethodTarget;
 import software.coley.recaf.services.analysis.plugin.semantic.NameTarget.VariableTarget;
 import software.coley.recaf.services.analysis.plugin.semantic.PluginSemanticService.MappingPlan;
+import software.coley.recaf.services.compile.CompilerDiagnostic;
+import software.coley.recaf.services.compile.CompilerResult;
+import software.coley.recaf.services.compile.JavacArgumentsBuilder;
 import software.coley.recaf.services.compile.JavacCompiler;
 import software.coley.recaf.services.mapping.MappingApplierService;
+import software.coley.recaf.services.mapping.MappingsAdapter;
 import software.coley.recaf.test.TestBase;
+import software.coley.recaf.workspace.model.BasicWorkspace;
 import software.coley.recaf.workspace.model.Workspace;
+import software.coley.recaf.workspace.model.bundle.BasicFileBundle;
+import software.coley.recaf.workspace.model.bundle.BasicJvmClassBundle;
+import software.coley.recaf.workspace.model.resource.WorkspaceResourceBuilder;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -338,6 +347,233 @@ class PluginSemanticServiceTest extends TestBase {
 			assertEquals(1, plan.count(), "Only the first of the clashing classes can be applied");
 			assertEquals(2, plan.problems().size(), plan.problems().toString());
 		}
+	}
+
+	@Nested
+	class AdvancedRecovery {
+		@Test
+		void resolvesEncryptedStringsWithColdSpotDuringIndexing() {
+			String yml = "name: CipherPlugin\nversion: 1.0\nmain: z.a\n";
+			Map<String, String> sources = new java.util.LinkedHashMap<>();
+			sources.put("org/bukkit/command/PluginCommand", "package org.bukkit.command; public class PluginCommand {}");
+			sources.put("org/bukkit/configuration/file/FileConfiguration", """
+					package org.bukkit.configuration.file;
+					public class FileConfiguration { public int getInt(String k) { return 0; } }""");
+			sources.put("org/bukkit/plugin/java/JavaPlugin", """
+					package org.bukkit.plugin.java;
+					public class JavaPlugin {
+						public org.bukkit.configuration.file.FileConfiguration getConfig() { return null; }
+						public org.bukkit.command.PluginCommand getCommand(String n) { return null; }
+					}""");
+			sources.put("org/bukkit/permissions/Permissible", """
+					package org.bukkit.permissions;
+					public interface Permissible { boolean hasPermission(String name); }""");
+			sources.put("z/a", """
+					package z;
+					public class a extends org.bukkit.plugin.java.JavaPlugin implements org.bukkit.permissions.Permissible {
+						private static String d(int[] data, int key) {
+							char[] out = new char[data.length];
+							for (int i = 0; i < data.length; i++) out[i] = (char) (data[i] ^ key);
+							return new String(out);
+						}
+						public void onEnable() {
+							// "arena.max-players" ^ 0x2A
+							getConfig().getInt(d(new int[]{75,88,79,68,75,4,71,75,82,7,90,70,75,83,79,88,89}, 0x2A));
+							// "cipher.admin" ^ 0x15
+							hasPermission(d(new int[]{118,124,101,125,112,103,59,116,113,120,124,123}, 0x15));
+							// "arena" ^ 0x07
+							getCommand(d(new int[]{102,117,98,105,102}, 0x07));
+						}
+						public boolean hasPermission(String name) { return false; }
+					}""");
+			Workspace workspace = compilePlugin(yml, sources);
+			service.getServiceConfig().getUseColdSpotResolution().setValue(true);
+
+			PluginIndex index = service.getIndex(workspace);
+			assertElement(index, PluginElementKind.CONFIG_KEY, "arena.max-players", "z/a.onEnable()V");
+			assertElement(index, PluginElementKind.PERMISSION, "cipher.admin", "z/a.onEnable()V");
+			assertElement(index, PluginElementKind.COMMAND, "arena", "z/a.onEnable()V");
+		}
+
+		@Test
+		void recognizesDomainPatternsAndPropagatesMultiHop() {
+			String yml = "name: ArenaCore\nversion: 1.0\nmain: p.a\n";
+			Map<String, String> sources = new java.util.LinkedHashMap<>();
+			sources.put("org/bukkit/configuration/ConfigurationSection", """
+					package org.bukkit.configuration;
+					public interface ConfigurationSection {
+						String getString(String path);
+						int getInt(String path);
+					}""");
+			sources.put("org/bukkit/configuration/file/FileConfiguration", """
+					package org.bukkit.configuration.file;
+					public class FileConfiguration implements org.bukkit.configuration.ConfigurationSection {
+						public String getString(String path) { return null; }
+						public int getInt(String path) { return 0; }
+					}""");
+			sources.put("org/bukkit/inventory/InventoryHolder", "package org.bukkit.inventory; public interface InventoryHolder {}");
+			sources.put("org/bukkit/inventory/Inventory", "package org.bukkit.inventory; public interface Inventory {}");
+			sources.put("org/bukkit/Bukkit", """
+					package org.bukkit;
+					import org.bukkit.inventory.*;
+					public class Bukkit {
+						public static Inventory createInventory(InventoryHolder owner, int size, String title) { return null; }
+					}""");
+			sources.put("org/bukkit/command/CommandSender", "package org.bukkit.command; public interface CommandSender { void sendMessage(String m); }");
+			sources.put("org/bukkit/command/Command", "package org.bukkit.command; public class Command {}");
+			sources.put("org/bukkit/command/CommandExecutor", """
+					package org.bukkit.command;
+					public interface CommandExecutor { boolean onCommand(CommandSender s, Command c, String l, String[] args); }""");
+			sources.put("org/bukkit/plugin/java/JavaPlugin", """
+					package org.bukkit.plugin.java;
+					public class JavaPlugin {
+						public org.bukkit.configuration.file.FileConfiguration getConfig() { return null; }
+						public void saveDefaultConfig() {}
+					}""");
+
+			// Config-backed POJO
+			sources.put("p/b", """
+					package p;
+					public class b {
+						private int a;
+						private String b;
+						public void load(org.bukkit.configuration.file.FileConfiguration cfg) {
+							this.a = cfg.getInt("arena.min-players");
+							this.b = cfg.getString("arena.world-name");
+						}
+					}""");
+			// SQL repository
+			sources.put("p/c", """
+					package p;
+					import java.sql.*;
+					public class c {
+						public void a(Connection conn) throws Exception {
+							PreparedStatement ps = conn.prepareStatement("SELECT * FROM crates WHERE id = ?");
+							ps.executeQuery();
+						}
+						public void b(Connection conn) throws Exception {
+							PreparedStatement ps = conn.prepareStatement("INSERT INTO crates VALUES (?)");
+							ps.executeUpdate();
+						}
+					}""");
+			// GUI with title
+			sources.put("p/d", """
+					package p;
+					public class d implements org.bukkit.inventory.InventoryHolder {
+						public void open() {
+							org.bukkit.Bukkit.createInventory(this, 27, "§6Shop Menu");
+						}
+					}""");
+			// Subcommand dispatcher + subcommand class + message manager calls
+			sources.put("p/e", """
+					package p;
+					public class e {
+						public void a(org.bukkit.command.CommandSender s) { s.sendMessage("reloaded"); }
+					}""");
+			sources.put("p/f", """
+					package p;
+					public class f {
+						public String a(String key) { return key; }
+					}""");
+			sources.put("p/g", """
+					package p;
+					import org.bukkit.command.*;
+					public class g implements CommandExecutor {
+						private f a;
+						public boolean onCommand(CommandSender s, Command c, String l, String[] args) {
+							if (args.length > 0 && args[0].equalsIgnoreCase("reload")) {
+								new e().a(s);
+								return true;
+							}
+							s.sendMessage(a.a("messages.no-perm"));
+							s.sendMessage(a.a("messages.usage"));
+							return false;
+						}
+					}""");
+			// Multi-hop: Map<UUID, p/h> -> p/h = PlayerData, p/i.a = playerDataMap, p/i.b() = getPlayerDataMap()
+			// Delegate: p/j.a(JavaPlugin) -> saveDefaultConfig()
+			sources.put("p/h", "package p; public class h { int x; }");
+			sources.put("p/i", """
+					package p;
+					import java.util.*;
+					public class i {
+						private Map<UUID, h> a = new HashMap<>();
+						public Map<UUID, h> b() { return a; }
+					}""");
+			sources.put("p/j", """
+					package p;
+					public class j {
+						public void a(org.bukkit.plugin.java.JavaPlugin plugin) { plugin.saveDefaultConfig(); }
+					}""");
+			sources.put("p/a", "package p; public class a extends org.bukkit.plugin.java.JavaPlugin {}");
+
+			Workspace workspace = compilePlugin(yml, sources);
+			Map<NameTarget, NameSuggestion> suggestions = suggestionsByTarget(workspace);
+
+			assertName(suggestions, new ClassTarget("p/b"), "ArenaConfig", NamingClue.PATTERN);
+			assertName(suggestions, new ClassTarget("p/c"), "CratesRepository", NamingClue.PATTERN);
+			assertName(suggestions, new MethodTarget("p/c", "a", "(Ljava/sql/Connection;)V"), "loadCrates", NamingClue.PATTERN);
+			assertName(suggestions, new MethodTarget("p/c", "b", "(Ljava/sql/Connection;)V"), "saveCrates", NamingClue.PATTERN);
+			assertName(suggestions, new ClassTarget("p/d"), "ShopMenu", NamingClue.STRING_CONSTANT);
+			assertName(suggestions, new ClassTarget("p/e"), "ReloadSubCommand", NamingClue.STRING_CONSTANT);
+			assertName(suggestions, new ClassTarget("p/f"), "MessageManager", NamingClue.PATTERN);
+			assertName(suggestions, new MethodTarget("p/f", "a", "(Ljava/lang/String;)Ljava/lang/String;"), "getMessage", NamingClue.PATTERN);
+			assertName(suggestions, new ClassTarget("p/h"), "PlayerData", NamingClue.PROPAGATION);
+			assertName(suggestions, new FieldTarget("p/i", "a", "Ljava/util/Map;"), "playerDataMap", NamingClue.MEMBER_TYPE);
+			assertName(suggestions, new MethodTarget("p/i", "b", "()Ljava/util/Map;"), "getPlayerDataMap", NamingClue.ACCESSOR);
+			assertName(suggestions, new MethodTarget("p/j", "a", "(Lorg/bukkit/plugin/java/JavaPlugin;)V"), "saveDefaultConfig", NamingClue.PROPAGATION);
+		}
+
+		@Test
+		void humanRenamePropagatesToCollectionHolderAndFields() {
+			String yml = "name: ArenaCore\nversion: 1.0\nmain: q.a\n";
+			Map<String, String> sources = new java.util.LinkedHashMap<>();
+			sources.put("org/bukkit/plugin/java/JavaPlugin", "package org.bukkit.plugin.java; public class JavaPlugin {}");
+			sources.put("q/a", "package q; public class a extends org.bukkit.plugin.java.JavaPlugin {}");
+			sources.put("q/x", "package q; public class x { int id; }");
+			sources.put("q/y", """
+					package q;
+					import java.util.*;
+					public class y {
+						private List<x> a = new ArrayList<>();
+					}""");
+			Workspace workspace = compilePlugin(yml, sources);
+
+			// Before human rename: 'q/x' and 'q/y' are opaque.
+			Map<NameTarget, NameSuggestion> before = suggestionsByTarget(workspace);
+			assertNull(before.get(new ClassTarget("q/y")));
+
+			// Human renames q/x -> q/Arena
+			MappingsAdapter mappings = new MappingsAdapter(true, true);
+			mappings.addClass("q/x", "q/Arena");
+			recaf.get(MappingApplierService.class).inWorkspace(workspace).applyToPrimaryResource(mappings).apply();
+
+			Map<NameTarget, NameSuggestion> after = suggestionsByTarget(workspace);
+			assertName(after, new ClassTarget("q/y"), "ArenaManager", NamingClue.PROPAGATION);
+			assertName(after, new FieldTarget("q/y", "a", "Ljava/util/List;"), "arenas", NamingClue.MEMBER_TYPE);
+		}
+	}
+
+	@Nonnull
+	private static Workspace compilePlugin(@Nonnull String pluginYml, @Nonnull Map<String, String> sources) {
+		CompilerResult result = javac.compile(new JavacArgumentsBuilder()
+				.withClassSources(sources)
+				.withVersionTarget(17)
+				.build(), null, null);
+		assertTrue(result.wasSuccess(), () -> result.getDiagnostics().stream()
+				.map(CompilerDiagnostic::toString).collect(Collectors.joining("\n")));
+		BasicJvmClassBundle classes = new BasicJvmClassBundle();
+		result.getCompilations().forEach((name, bytecode) -> {
+			if (!name.startsWith("org/"))
+				classes.initialPut(new JvmClassInfoBuilder(bytecode).build());
+		});
+		BasicFileBundle files = new BasicFileBundle();
+		files.initialPut(software.coley.recaf.test.TestClassUtils.createFile("plugin.yml",
+				pluginYml.getBytes(StandardCharsets.UTF_8)));
+		return new BasicWorkspace(new WorkspaceResourceBuilder()
+				.withJvmClassBundle(classes)
+				.withFileBundle(files)
+				.build());
 	}
 
 	/**

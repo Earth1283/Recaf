@@ -17,7 +17,13 @@ import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.Access
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.AccessorKind;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.Behavior;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.ConstantUse;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.DelegateCall;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.FlowTarget;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.GuiSignal;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.SqlOperation;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.SqlUse;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.StringCallSite;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.SubcommandDispatch;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.ValueFlow;
 import software.coley.recaf.services.inheritance.InheritanceGraph;
 import software.coley.recaf.services.inheritance.InheritanceVertex;
@@ -47,6 +53,13 @@ import java.util.stream.Collectors;
  */
 public final class SemanticNameSuggester {
 	private static final int SHARED_TYPE_NAME_CONFIDENCE = NameSuggestion.RECOMMENDED_CONFIDENCE - 10;
+	private static final int MAX_PROPAGATION_ROUNDS = 4;
+	private static final Set<String> GENERIC_METHOD_NAMES = Set.of(
+			"get", "set", "put", "add", "remove", "contains", "size", "isEmpty", "clear",
+			"valueOf", "toString", "equals", "hashCode", "format", "run", "call", "apply", "accept", "test");
+	private static final Set<String> PLAYER_KEY_TYPES = Set.of(
+			"java/util/UUID", "org/bukkit/entity/Player", "org/bukkit/OfflinePlayer",
+			"net/md_5/bungee/api/connection/ProxiedPlayer", "java/lang/String");
 	private static final Map<String, String> TYPE_NAMES = new HashMap<>();
 	private static final Set<String> COLLECTION_TYPES = Set.of("java/util/List", "java/util/ArrayList",
 			"java/util/LinkedList", "java/util/Set", "java/util/HashSet", "java/util/LinkedHashSet", "java/util/TreeSet",
@@ -225,12 +238,34 @@ public final class SemanticNameSuggester {
 	@Nonnull
 	private List<NameSuggestion> run() {
 		proposeClassNames();
+		proposeMethodPatterns();
+
+		long prevScore = -1;
+		for (int round = 0; round < MAX_PROPAGATION_ROUNDS; round++) {
+			propagateClassNames();
+			proposeFieldNames();
+			proposeAccessorMethods();
+			proposeDelegateMethods();
+			long score = proposalScore();
+			if (score == prevScore)
+				break;
+			prevScore = score;
+		}
+
 		List<NameSuggestion> suggestions = new ArrayList<>(assignClassNames());
-		proposeFieldNames();
 		suggestions.addAll(assignFieldNames());
 		suggestions.addAll(assignMethodNames());
 		suggestions.addAll(assignVariableNames());
 		return suggestions;
+	}
+
+	private long proposalScore() {
+		long score = 0;
+		for (Proposal p : classProposals.values())
+			score += p.confidence();
+		for (Proposal p : memberProposals.values())
+			score += p.confidence();
+		return score;
 	}
 
 	// ==================== Classes ==================== //
@@ -302,6 +337,195 @@ public final class SemanticNameSuggester {
 		for (PluginElement element : index.ofKind(PluginElementKind.MESSAGE_LISTENER))
 			proposeClass(element.location().className(), "MessageListener", NamingClue.API_TYPE,
 					"Implements PluginMessageListener", 45);
+
+		proposeDomainClassPatterns();
+	}
+
+	private void proposeDomainClassPatterns() {
+		NamingFacts facts = index.namingFacts();
+
+		// 1. GUI / Menu titles
+		for (GuiSignal signal : facts.guiSignals()) {
+			if (signal.title() == null)
+				continue;
+			String base = NameHeuristics.toPascalCase(signal.title());
+			if (base.isEmpty())
+				continue;
+			if (base.endsWith("Menu") || base.endsWith("Gui") || base.endsWith("GUI"))
+				base = base.substring(0, base.length() - (base.endsWith("Menu") ? 4 : 3));
+			if (!base.isEmpty()) {
+				proposeClass(signal.className(), base + "Menu", NamingClue.STRING_CONSTANT,
+						"Inventory menu titled \"" + signal.title() + "\"", 75);
+			}
+		}
+
+		// 2. Subcommand classes
+		for (SubcommandDispatch dispatch : facts.subcommandDispatches()) {
+			if (dispatch.target().isClass()) {
+				String base = NameHeuristics.toPascalCase(dispatch.literal());
+				if (!base.isEmpty()) {
+					proposeClass(dispatch.target().className(), base + "SubCommand", NamingClue.STRING_CONSTANT,
+							"Subcommand '" + dispatch.literal() + "' dispatched from " + dispatch.callerMethod().display(), 80);
+				}
+			}
+		}
+
+		// 3. Config-backed POJOs (>= 2 config keys stored in fields of a non-main/non-listener/non-command class)
+		Map<String, List<String>> configKeysByClass = new LinkedHashMap<>();
+		for (ValueFlow flow : facts.valueFlows()) {
+			if (flow.target() == FlowTarget.FIELD && flow.source() == PluginElementKind.CONFIG_KEY && flow.field() != null)
+				configKeysByClass.computeIfAbsent(flow.field().className(), k -> new ArrayList<>()).add(flow.key());
+		}
+		configKeysByClass.forEach((cls, keys) -> {
+			if (keys.size() < 2 || mainClasses.contains(cls) || classProposals.containsKey(cls))
+				return;
+			String prefix = commonDottedPrefix(keys);
+			String base = prefix != null ? NameHeuristics.toPascalCase(prefix) : "";
+			String name = base.isEmpty() ? "PluginConfig" : (base.endsWith("Config") ? base : base + "Config");
+			proposeClass(cls, name, NamingClue.PATTERN,
+					"Populates " + keys.size() + " fields from config" + (prefix != null ? " ('" + prefix + ".*')" : ""), 70);
+		});
+
+		// 4. SQL / Repository classes
+		Map<String, Set<String>> tablesByClass = new LinkedHashMap<>();
+		for (SqlUse use : facts.sqlUses())
+			tablesByClass.computeIfAbsent(use.method().className(), k -> new LinkedHashSet<>()).add(use.tableName());
+		tablesByClass.forEach((cls, tables) -> {
+			if (mainClasses.contains(cls))
+				return;
+			if (tables.size() == 1) {
+				String table = tables.iterator().next();
+				String base = NameHeuristics.toPascalCase(table);
+				if (!base.isEmpty()) {
+					proposeClass(cls, base + "Repository", NamingClue.PATTERN,
+							"Executes SQL queries against table '" + table + "'", 75);
+				}
+			} else {
+				proposeClass(cls, "DatabaseStorage", NamingClue.PATTERN,
+						"Executes SQL queries against " + tables.size() + " tables", 65);
+			}
+		});
+
+		// 5. Message / Locale manager
+		Map<CodeLocation, Integer> messageCallCounts = new LinkedHashMap<>();
+		for (StringCallSite site : facts.stringCallSites()) {
+			if (site.fedToSendMessage() || site.literal().startsWith("messages.") || site.literal().startsWith("lang.")
+					|| site.literal().startsWith("locale.")) {
+				messageCallCounts.merge(site.targetMethod(), 1, Integer::sum);
+			}
+		}
+		messageCallCounts.forEach((targetMethod, count) -> {
+			if (count >= 2 && !mainClasses.contains(targetMethod.className())) {
+				proposeClass(targetMethod.className(), "MessageManager", NamingClue.PATTERN,
+						"Looked up with " + count + " message/locale keys", 70);
+			}
+		});
+	}
+
+	@Nullable
+	private static String commonDottedPrefix(@Nonnull List<String> keys) {
+		String first = keys.getFirst();
+		int dot = first.indexOf('.');
+		if (dot <= 0)
+			return null;
+		String prefix = first.substring(0, dot);
+		for (int i = 1; i < keys.size(); i++) {
+			if (!keys.get(i).startsWith(prefix + '.'))
+				return null;
+		}
+		return prefix;
+	}
+
+	private void propagateClassNames() {
+		for (JvmClassInfo cls : classes.values()) {
+			String owner = cls.getName();
+			if (mainClasses.contains(owner))
+				continue;
+
+			// Collection / Map holder <-> element propagation
+			for (FieldMember field : cls.getFields()) {
+				if (field.hasSyntheticModifier() || field.hasEnumModifier())
+					continue;
+				String sig = field.getSignature();
+				Type fieldType = Type.getType(field.getDescriptor());
+				if (sig == null || fieldType.getSort() != Type.OBJECT)
+					continue;
+				String internal = fieldType.getInternalName();
+				List<String> typeArgs = parseGenericTypeArgs(sig);
+				if (MAP_TYPES.contains(internal) && typeArgs.size() == 2) {
+					String keyType = typeArgs.get(0);
+					String valType = typeArgs.get(1);
+					if (PLAYER_KEY_TYPES.contains(keyType) && classes.containsKey(valType)
+							&& !hasReadableName(valType) && !mainClasses.contains(valType)) {
+						String stem = managerStem(owner);
+						String proposed = stem != null ? stem + "Data" : "PlayerData";
+						proposeClass(valType, proposed, NamingClue.PROPAGATION,
+								"Value type in " + NameHeuristics.simpleName(keyType) + "-keyed map of " + className(owner), 55);
+					}
+					propagateManagerFromElement(owner, valType);
+				} else if (COLLECTION_TYPES.contains(internal) && typeArgs.size() == 1) {
+					propagateManagerFromElement(owner, typeArgs.getFirst());
+				}
+			}
+
+			// Service-field class inference (only if class has no proposal yet and looks obfuscated)
+			if (!classProposals.containsKey(owner) && NameHeuristics.looksObfuscated(NameHeuristics.simpleName(owner))) {
+				String serviceClass = inferServiceManagerName(cls);
+				if (serviceClass != null) {
+					proposeClass(owner, serviceClass, NamingClue.PROPAGATION,
+							"Holds service field for " + serviceClass, 55);
+				}
+			}
+		}
+	}
+
+	private void propagateManagerFromElement(@Nonnull String owner, @Nonnull String elementType) {
+		if (!classes.containsKey(elementType) || !hasReadableName(elementType))
+			return;
+		if (classProposals.containsKey(owner) || !NameHeuristics.looksObfuscated(NameHeuristics.simpleName(owner)))
+			return;
+		String elemName = className(elementType);
+		if (elemName.endsWith("Manager") || elemName.endsWith("Service") || elemName.endsWith("Listener"))
+			return;
+		proposeClass(owner, elemName + "Manager", NamingClue.PROPAGATION,
+				"Manages collection/map of " + elemName, 60);
+	}
+
+	@Nullable
+	private String managerStem(@Nonnull String owner) {
+		if (!hasReadableName(owner))
+			return null;
+		String name = className(owner);
+		for (String suffix : List.of("Manager", "Service", "Storage", "Registry", "Handler")) {
+			if (name.endsWith(suffix) && name.length() > suffix.length())
+				return name.substring(0, name.length() - suffix.length());
+		}
+		return null;
+	}
+
+	@Nullable
+	private static String inferServiceManagerName(@Nonnull JvmClassInfo cls) {
+		String candidate = null;
+		for (FieldMember field : cls.getFields()) {
+			if (field.hasStaticModifier() || field.hasSyntheticModifier())
+				continue;
+			Type type = Type.getType(field.getDescriptor());
+			if (type.getSort() != Type.OBJECT)
+				continue;
+			String name = switch (type.getInternalName()) {
+				case "com/zaxxer/hikari/HikariDataSource", "javax/sql/DataSource", "java/sql/Connection" -> "DatabaseManager";
+				case "net/milkbox/vault/economy/Economy" -> "EconomyManager";
+				case "org/bukkit/configuration/file/FileConfiguration",
+				     "org/bukkit/configuration/file/YamlConfiguration" -> "ConfigManager";
+				default -> null;
+			};
+			if (name != null) {
+				if (candidate != null && !candidate.equals(name))
+					return null;
+				candidate = name;
+			}
+		}
+		return candidate;
 	}
 
 	private void proposeCommandClassNames(@Nonnull PluginElementKind kind, @Nonnull String suffix, int confidence) {
@@ -464,7 +688,12 @@ public final class SemanticNameSuggester {
 	@Nonnull
 	private String className(@Nonnull String internalName) {
 		String renamed = finalClassNames.get(internalName);
-		return NameHeuristics.simpleName(renamed != null ? renamed : internalName);
+		if (renamed != null)
+			return NameHeuristics.simpleName(renamed);
+		Proposal proposed = classProposals.get(internalName);
+		if (proposed != null)
+			return proposed.name();
+		return NameHeuristics.simpleName(internalName);
 	}
 
 	/**
@@ -472,6 +701,7 @@ public final class SemanticNameSuggester {
 	 */
 	private boolean hasReadableName(@Nonnull String internalName) {
 		return finalClassNames.containsKey(internalName) ||
+				classProposals.containsKey(internalName) ||
 				!NameHeuristics.looksObfuscated(NameHeuristics.simpleName(internalName));
 	}
 
@@ -620,14 +850,18 @@ public final class SemanticNameSuggester {
 		String renamed = finalFieldNames.get(field);
 		if (renamed != null)
 			return renamed;
+		if (field.memberName() != null && field.memberDescriptor() != null) {
+			Proposal proposed = memberProposals.get(new FieldTarget(field.className(), field.memberName(), field.memberDescriptor()));
+			if (proposed != null)
+				return proposed.name();
+		}
 		String current = field.memberName();
 		return current != null && !NameHeuristics.looksObfuscated(current) ? current : null;
 	}
 
 	// ==================== Methods ==================== //
 
-	@Nonnull
-	private List<NameSuggestion> assignMethodNames() {
+	private void proposeMethodPatterns() {
 		NamingFacts facts = index.namingFacts();
 		for (PluginElement handler : index.ofKind(PluginElementKind.EVENT_HANDLER)) {
 			if (handler.related() == null)
@@ -636,27 +870,6 @@ public final class SemanticNameSuggester {
 			String detail = handler.detail() != null ? " (" + handler.detail() + ")" : "";
 			proposeMethod(handler.location(), "on" + NameHeuristics.stripEventSuffix(event), NamingClue.EVENT,
 					"Event handler for " + event + detail, 90, true);
-		}
-		for (Accessor accessor : facts.accessors()) {
-			String field = fieldName(accessor.field());
-			if (accessor.kind() == AccessorKind.INSTANCE) {
-				proposeMethod(accessor.method(), "getInstance", NamingClue.ACCESSOR,
-						"Returns the singleton instance", 75, false);
-				continue;
-			}
-			if (field == null)
-				continue;
-			String property = isUpperSnake(field) ? NameHeuristics.toPascalCase(field) : NameHeuristics.upperFirst(field);
-			String name;
-			if (accessor.kind() == AccessorKind.SETTER) {
-				name = "set" + property;
-			} else {
-				boolean bool = "Z".equals(accessor.field().memberDescriptor());
-				name = bool && field.startsWith("is") && field.length() > 2 && Character.isUpperCase(field.charAt(2)) ? field :
-						(bool ? "is" : "get") + property;
-			}
-			proposeMethod(accessor.method(), name, NamingClue.ACCESSOR,
-					(accessor.kind() == AccessorKind.SETTER ? "Sets " : "Returns ") + "field " + field, 70, false);
 		}
 		for (ValueFlow flow : facts.valueFlows()) {
 			if (flow.target() != FlowTarget.RETURN)
@@ -689,6 +902,112 @@ public final class SemanticNameSuggester {
 			}
 		});
 
+		// Subcommand handler methods
+		for (SubcommandDispatch dispatch : facts.subcommandDispatches()) {
+			if (!dispatch.target().isMethod())
+				continue;
+			String mName = dispatch.target().memberName();
+			if ("onCommand".equals(mName) || "execute".equals(mName))
+				continue;
+			String base = NameHeuristics.toPascalCase(dispatch.literal());
+			if (!base.isEmpty()) {
+				proposeMethod(dispatch.target(), "handle" + base, NamingClue.STRING_CONSTANT,
+						"Handles /... " + dispatch.literal() + " subcommand", 70, false);
+			}
+		}
+
+		// SQL repository methods
+		Map<CodeLocation, Set<SqlUse>> sqlByMethod = new LinkedHashMap<>();
+		for (SqlUse use : facts.sqlUses())
+			sqlByMethod.computeIfAbsent(use.method(), k -> new LinkedHashSet<>()).add(use);
+		sqlByMethod.forEach((method, uses) -> {
+			if (uses.size() != 1)
+				return;
+			SqlUse use = uses.iterator().next();
+			String table = NameHeuristics.toPascalCase(use.tableName());
+			if (table.isEmpty())
+				return;
+			String name = switch (use.operation()) {
+				case CREATE -> "create" + table + "Table";
+				case SELECT -> "load" + table;
+				case INSERT, UPDATE -> "save" + table;
+				case DELETE -> "delete" + table;
+			};
+			proposeMethod(method, name, NamingClue.PATTERN,
+					"Executes SQL " + use.operation() + " on '" + use.tableName() + "'", 60, false);
+		});
+
+		// Message / locale lookup methods
+		Map<CodeLocation, Integer> messageCallCounts = new LinkedHashMap<>();
+		for (StringCallSite site : facts.stringCallSites()) {
+			if (site.fedToSendMessage() || site.literal().startsWith("messages.") || site.literal().startsWith("lang.")
+					|| site.literal().startsWith("locale.")) {
+				messageCallCounts.merge(site.targetMethod(), 1, Integer::sum);
+			}
+		}
+		messageCallCounts.forEach((targetMethod, count) -> {
+			if (count >= 2) {
+				proposeMethod(targetMethod, "getMessage", NamingClue.PATTERN,
+						"Looked up with " + count + " message/locale keys", 70, false);
+			}
+		});
+	}
+
+	private void proposeAccessorMethods() {
+		for (Accessor accessor : index.namingFacts().accessors()) {
+			if (accessor.kind() == AccessorKind.INSTANCE) {
+				proposeMethod(accessor.method(), "getInstance", NamingClue.ACCESSOR,
+						"Returns the singleton instance", 75, false);
+				continue;
+			}
+			String field = fieldName(accessor.field());
+			if (field == null)
+				continue;
+			String property = isUpperSnake(field) ? NameHeuristics.toPascalCase(field) : NameHeuristics.upperFirst(field);
+			String name;
+			if (accessor.kind() == AccessorKind.SETTER) {
+				name = "set" + property;
+			} else {
+				boolean bool = "Z".equals(accessor.field().memberDescriptor());
+				name = bool && field.startsWith("is") && field.length() > 2 && Character.isUpperCase(field.charAt(2)) ? field :
+						(bool ? "is" : "get") + property;
+			}
+			proposeMethod(accessor.method(), name, NamingClue.ACCESSOR,
+					(accessor.kind() == AccessorKind.SETTER ? "Sets " : "Returns ") + "field " + field, 70, false);
+		}
+	}
+
+	private void proposeDelegateMethods() {
+		for (DelegateCall delegate : index.namingFacts().delegates()) {
+			CodeLocation target = delegate.targetMethod();
+			if (target.memberName() == null || target.memberDescriptor() == null)
+				continue;
+			String targetName;
+			int confidence;
+			if (delegate.isApiTarget()) {
+				targetName = target.memberName();
+				if (GENERIC_METHOD_NAMES.contains(targetName) || NameHeuristics.looksObfuscated(targetName))
+					continue;
+				confidence = 60;
+			} else {
+				Proposal proposed = memberProposals.get(new MethodTarget(target.className(), target.memberName(), target.memberDescriptor()));
+				if (proposed != null) {
+					targetName = proposed.name();
+					confidence = Math.max(45, proposed.confidence() - 10);
+				} else if (!NameHeuristics.looksObfuscated(target.memberName()) && !GENERIC_METHOD_NAMES.contains(target.memberName())) {
+					targetName = target.memberName();
+					confidence = 55;
+				} else {
+					continue;
+				}
+			}
+			proposeMethod(delegate.method(), targetName, NamingClue.PROPAGATION,
+					"Delegates to " + className(target.className()) + "." + targetName, confidence, false);
+		}
+	}
+
+	@Nonnull
+	private List<NameSuggestion> assignMethodNames() {
 		List<NameSuggestion> suggestions = new ArrayList<>();
 		Map<String, Set<String>> usedByClass = new HashMap<>();
 		List<Map.Entry<NameTarget, Proposal>> methods = memberProposals.entrySet().stream()
@@ -898,10 +1217,30 @@ public final class SemanticNameSuggester {
 	@Nullable
 	private TypeName genericCollectionName(@Nonnull String internal, @Nonnull String signature) {
 		// 'Ljava/util/Map<Ljava/util/UUID;Lcom/example/Home;>;' --> [java/util/UUID, com/example/Home]
+		List<String> arguments = parseGenericTypeArgs(signature);
+		if (COLLECTION_TYPES.contains(internal) && arguments.size() == 1) {
+			TypeName element = typeName(Type.getObjectType(arguments.getFirst()), null);
+			if (element != null)
+				return new TypeName(NameHeuristics.plural(element.name()), "Collection of " +
+						NameHeuristics.simpleName(arguments.getFirst()), element.confidence() - 15);
+		} else if (MAP_TYPES.contains(internal) && arguments.size() == 2) {
+			TypeName value = typeName(Type.getObjectType(arguments.get(1)), null);
+			TypeName key = typeName(Type.getObjectType(arguments.get(0)), null);
+			String reason = "Map of " + NameHeuristics.simpleName(arguments.get(0)) + " to " + NameHeuristics.simpleName(arguments.get(1));
+			if (value != null)
+				return new TypeName(value.name() + "Map", reason, value.confidence() - 25);
+			if (key != null)
+				return new TypeName(key.name() + "Map", reason, key.confidence() - 30);
+		}
+		return null;
+	}
+
+	@Nonnull
+	private static List<String> parseGenericTypeArgs(@Nonnull String signature) {
 		int open = signature.indexOf('<');
 		int close = signature.lastIndexOf('>');
 		if (open < 0 || close < open)
-			return null;
+			return List.of();
 		List<String> arguments = new ArrayList<>();
 		String inner = signature.substring(open + 1, close);
 		int depth = 0;
@@ -918,21 +1257,7 @@ public final class SemanticNameSuggester {
 				start = -1;
 			}
 		}
-		if (COLLECTION_TYPES.contains(internal) && arguments.size() == 1) {
-			TypeName element = typeName(Type.getObjectType(arguments.getFirst()), null);
-			if (element != null)
-				return new TypeName(NameHeuristics.plural(element.name()), "Collection of " +
-						NameHeuristics.simpleName(arguments.getFirst()), element.confidence() - 15);
-		} else if (MAP_TYPES.contains(internal) && arguments.size() == 2) {
-			TypeName value = typeName(Type.getObjectType(arguments.get(1)), null);
-			TypeName key = typeName(Type.getObjectType(arguments.get(0)), null);
-			String reason = "Map of " + NameHeuristics.simpleName(arguments.get(0)) + " to " + NameHeuristics.simpleName(arguments.get(1));
-			if (value != null)
-				return new TypeName(value.name() + "Map", reason, value.confidence() - 25);
-			if (key != null)
-				return new TypeName(key.name() + "Map", reason, key.confidence() - 30);
-		}
-		return null;
+		return arguments;
 	}
 
 	private static boolean isReadableTypePackage(@Nonnull String internal) {

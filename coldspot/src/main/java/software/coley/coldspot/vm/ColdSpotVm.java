@@ -51,6 +51,7 @@ import java.util.Set;
  * Sandboxed partial-evaluating / abstract JVM bytecode interpreter.
  */
 public final class ColdSpotVm {
+	private static final int MAX_QUEUED_STATES = 64;
 	private final ClassResolver resolver;
 	private final ColdConfig config;
 
@@ -164,6 +165,10 @@ public final class ColdSpotVm {
 
 		ColdHeap lastHeap = initialHeap;
 		while (!worklist.isEmpty()) {
+			if (ctx.stepsExecuted >= config.maxSteps()) {
+				ctx.truncatedByBudget = true;
+				break;
+			}
 			VmState state = worklist.poll();
 			lastHeap = state.heap;
 			runState(state, ctx, worklist);
@@ -965,6 +970,14 @@ public final class ColdSpotVm {
 		}
 
 		ctx.recordBranch(site, BranchOutcome.BOTH);
+		if (worklist.size() >= MAX_QUEUED_STATES) {
+			ctx.truncatedByBudget = true;
+			if (aOrigin >= 0) {
+				setLocal(frame, aOrigin, fallLocal);
+			}
+			frame.pc++;
+			return;
+		}
 		VmState forked = state.copy();
 		Frame forkedFrame = forked.callStack.peek();
 		if (aOrigin >= 0) {
@@ -1035,6 +1048,13 @@ public final class ColdSpotVm {
 		}
 
 		ctx.recordBranch(site, BranchOutcome.BOTH);
+		if (worklist.size() >= MAX_QUEUED_STATES) {
+			ctx.truncatedByBudget = true;
+			if (aOrigin >= 0) setLocal(frame, aOrigin, fallA);
+			if (bOrigin >= 0) setLocal(frame, bOrigin, fallB);
+			frame.pc++;
+			return;
+		}
 		VmState forked = state.copy();
 		Frame forkedFrame = forked.callStack.peek();
 		if (aOrigin >= 0) {
@@ -1239,10 +1259,12 @@ public final class ColdSpotVm {
 			if (first) {
 				frame.pc = targetPc;
 				first = false;
-			} else {
+			} else if (worklist.size() < MAX_QUEUED_STATES) {
 				VmState forked = state.copy();
 				forked.callStack.peek().pc = targetPc;
 				worklist.add(forked);
+			} else {
+				ctx.truncatedByBudget = true;
 			}
 		}
 	}

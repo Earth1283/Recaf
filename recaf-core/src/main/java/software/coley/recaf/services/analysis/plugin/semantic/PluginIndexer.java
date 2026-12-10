@@ -10,6 +10,8 @@ import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -29,7 +31,13 @@ import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.Access
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.AccessorKind;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.Behavior;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.ConstantUse;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.DelegateCall;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.FlowTarget;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.GuiSignal;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.SqlOperation;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.SqlUse;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.StringCallSite;
+import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.SubcommandDispatch;
 import software.coley.recaf.services.analysis.plugin.semantic.NamingFacts.ValueFlow;
 import software.coley.recaf.workspace.model.Workspace;
 import software.coley.recaf.workspace.model.bundle.JvmClassBundle;
@@ -47,6 +55,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.UnaryOperator;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Builds a {@link PluginIndex} by reading the bytecode of a plugin.
@@ -111,6 +122,19 @@ public final class PluginIndexer implements Opcodes {
 	private static final Set<String> METADATA_METHODS = Set.of("setMetadata", "getMetadata", "hasMetadata", "removeMetadata");
 	private static final Set<String> CONFIG_IO_METHODS = Set.of("saveDefaultConfig", "reloadConfig", "saveConfig",
 			"saveResource", "loadConfiguration");
+	private static final Set<String> SQL_METHODS = Set.of(
+			"prepareStatement", "execute", "executeQuery", "executeUpdate", "addBatch");
+	private static final Pattern SQL_CREATE_PATTERN = Pattern.compile(
+			"(?is)^\\s*CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?[`\"\\[]?([A-Za-z0-9_]+)");
+	private static final Pattern SQL_SELECT_PATTERN = Pattern.compile(
+			"(?is)^\\s*SELECT\\s+.+?\\s+FROM\\s+[`\"\\[]?([A-Za-z0-9_]+)");
+	private static final Pattern SQL_INSERT_PATTERN = Pattern.compile(
+			"(?is)^\\s*INSERT\\s+(?:OR\\s+\\w+\\s+|IGNORE\\s+)?INTO\\s+[`\"\\[]?([A-Za-z0-9_]+)");
+	private static final Pattern SQL_UPDATE_PATTERN = Pattern.compile(
+			"(?is)^\\s*UPDATE\\s+[`\"\\[]?([A-Za-z0-9_]+)\\s+SET\\b");
+	private static final Pattern SQL_DELETE_PATTERN = Pattern.compile(
+			"(?is)^\\s*DELETE\\s+FROM\\s+[`\"\\[]?([A-Za-z0-9_]+)");
+	private static final Pattern COLOR_CODE_PATTERN = Pattern.compile("[§&][0-9A-FK-ORXa-fk-orx]");
 	private static final Set<String> INTERESTING_CALLS;
 	/** Package prefixes, or package parts when starting with '/', of libraries that plugins commonly shade. */
 	private static final List<String> SHADED_LIBRARIES = List.of(
@@ -131,13 +155,17 @@ public final class PluginIndexer implements Opcodes {
 		calls.addAll(Set.of("getCommand", "setExecutor", "setTabCompleter", "registerEvents", "registerListener",
 				"registerCommand", "register", "callEvent", "hasPermission", "isPermissionSet", "setPermission",
 				"<init>", "fromString", "minecraft", "getPlugin", "isPluginEnabled", "getRegistration", "load",
-				"getConnection"));
+				"getConnection", "prepareStatement", "execute", "executeQuery", "executeUpdate", "addBatch",
+				"createInventory", "equalsIgnoreCase", "equals", "put", "sendMessage", "broadcastMessage"));
 		INTERESTING_CALLS = Collections.unmodifiableSet(calls);
 	}
 
 	private final Workspace workspace;
 	private final List<MinecraftPluginManifest> manifests;
 	private final boolean skipShadedLibraries;
+	@Nullable
+	private final UnaryOperator<JvmClassInfo> classOverlay;
+	private final boolean useColdSpot;
 	private final Map<String, ClassNode> classes = new TreeMap<>();
 	private final Set<String> manifestLifecycleClasses = new HashSet<>();
 	private final Map<String, Set<String>> supertypeCache = new HashMap<>();
@@ -148,12 +176,24 @@ public final class PluginIndexer implements Opcodes {
 	private final Set<ConstantUse> constantUses = new LinkedHashSet<>();
 	private final List<Accessor> accessors = new ArrayList<>();
 	private final Map<CodeLocation, Set<Behavior>> behaviors = new LinkedHashMap<>();
+	private final List<SubcommandDispatch> subcommandDispatches = new ArrayList<>();
+	private final List<SqlUse> sqlUses = new ArrayList<>();
+	private final List<DelegateCall> delegates = new ArrayList<>();
+	private final List<StringCallSite> stringCallSites = new ArrayList<>();
+	private final List<GuiSignal> guiSignals = new ArrayList<>();
+	@Nullable
+	private ColdSpotStringResolver coldSpotResolver;
+	@Nullable
+	private ClassNode currentClass;
 
 	private PluginIndexer(@Nonnull Workspace workspace, @Nonnull List<MinecraftPluginManifest> manifests,
-	                      boolean skipShadedLibraries) {
+	                      boolean skipShadedLibraries, @Nullable UnaryOperator<JvmClassInfo> classOverlay,
+	                      boolean useColdSpot) {
 		this.workspace = workspace;
 		this.manifests = manifests;
 		this.skipShadedLibraries = skipShadedLibraries;
+		this.classOverlay = classOverlay;
+		this.useColdSpot = useColdSpot;
 	}
 
 	/**
@@ -170,7 +210,30 @@ public final class PluginIndexer implements Opcodes {
 	public static PluginIndex index(@Nonnull Workspace workspace,
 	                                @Nonnull List<MinecraftPluginManifest> manifests,
 	                                boolean skipShadedLibraries) {
-		return new PluginIndexer(workspace, manifests, skipShadedLibraries).run();
+		return index(workspace, manifests, skipShadedLibraries, null, true);
+	}
+
+	/**
+	 * @param workspace
+	 * 		Workspace containing the plugin as its primary resource.
+	 * @param manifests
+	 * 		Manifests found in the primary resource.
+	 * @param skipShadedLibraries
+	 * 		{@code true} to ignore classes in packages of libraries plugins commonly shade, such as bStats.
+	 * @param classOverlay
+	 * 		Optional overlay mapping a workspace class to a simplified/deobfuscated copy for indexing.
+	 * @param useColdSpot
+	 * 		{@code true} to lazily evaluate non-constant string arguments and returns using ColdSpot.
+	 *
+	 * @return Index of the plugin.
+	 */
+	@Nonnull
+	public static PluginIndex index(@Nonnull Workspace workspace,
+	                                @Nonnull List<MinecraftPluginManifest> manifests,
+	                                boolean skipShadedLibraries,
+	                                @Nullable UnaryOperator<JvmClassInfo> classOverlay,
+	                                boolean useColdSpot) {
+		return new PluginIndexer(workspace, manifests, skipShadedLibraries, classOverlay, useColdSpot).run();
 	}
 
 	/**
@@ -192,6 +255,9 @@ public final class PluginIndexer implements Opcodes {
 		for (JvmClassInfo cls : workspace.getPrimaryResource().getJvmClassBundle().values()) {
 			if (skipShadedLibraries && isShadedLibrary(cls.getName()))
 				continue;
+			JvmClassInfo effective = classOverlay != null ? classOverlay.apply(cls) : null;
+			if (effective != null)
+				cls = effective;
 			try {
 				ClassNode node = new ClassNode();
 				cls.getClassReader().accept(node, ClassReader.SKIP_FRAMES);
@@ -200,6 +266,8 @@ public final class PluginIndexer implements Opcodes {
 				logger.debug("Skipping unreadable class '{}' in plugin indexing", cls.getName(), t);
 			}
 		}
+
+		coldSpotResolver = useColdSpot ? new ColdSpotStringResolver(workspace, classes) : null;
 
 		// Values that other classes refer to have to be known before looking at uses.
 		for (ClassNode node : classes.values()) {
@@ -217,7 +285,9 @@ public final class PluginIndexer implements Opcodes {
 		assignDefaultExecutors();
 
 		NamingFacts facts = new NamingFacts(List.copyOf(valueFlows), List.copyOf(constantUses),
-				List.copyOf(accessors), Collections.unmodifiableMap(behaviors));
+				List.copyOf(accessors), Collections.unmodifiableMap(behaviors),
+				List.copyOf(subcommandDispatches), List.copyOf(sqlUses),
+				List.copyOf(delegates), List.copyOf(stringCallSites), List.copyOf(guiSignals));
 		return new PluginIndex(manifests, removeRedundant(elements), facts);
 	}
 
@@ -245,21 +315,26 @@ public final class PluginIndexer implements Opcodes {
 			return;
 
 		// Command classes pass their name to the super constructor: 'super("heal", ...)'
-		for (MethodNode method : node.methods) {
-			if (!"<init>".equals(method.name))
-				continue;
-			for (AbstractInsnNode insn : method.instructions) {
-				if (insn instanceof MethodInsnNode call && call.getOpcode() == INVOKESPECIAL &&
-						"<init>".equals(call.name) && call.owner.equals(node.superName) &&
-						call.desc.startsWith("(Ljava/lang/String;")) {
-					MethodFlow flow = MethodFlow.analyze(node.name, method);
-					String name = flow == null ? null : key(flow, call, 0, PluginElementKind.COMMAND);
-					if (name != null) {
-						commandClassNames.put(node.name, name);
-						return;
+		currentClass = node;
+		try {
+			for (MethodNode method : node.methods) {
+				if (!"<init>".equals(method.name))
+					continue;
+				for (AbstractInsnNode insn : method.instructions) {
+					if (insn instanceof MethodInsnNode call && call.getOpcode() == INVOKESPECIAL &&
+							"<init>".equals(call.name) && call.owner.equals(node.superName) &&
+							call.desc.startsWith("(Ljava/lang/String;")) {
+						MethodFlow flow = MethodFlow.analyze(node.name, method);
+						String name = flow == null ? null : key(flow, call, 0, PluginElementKind.COMMAND);
+						if (name != null) {
+							commandClassNames.put(node.name, name);
+							return;
+						}
 					}
 				}
 			}
+		} finally {
+			currentClass = null;
 		}
 	}
 
@@ -317,6 +392,15 @@ public final class PluginIndexer implements Opcodes {
 	}
 
 	private void indexClass(@Nonnull ClassNode node) {
+		currentClass = node;
+		try {
+			indexClassBody(node);
+		} finally {
+			currentClass = null;
+		}
+	}
+
+	private void indexClassBody(@Nonnull ClassNode node) {
 		String name = node.name;
 		String simple = NameHeuristics.simpleName(name);
 		CodeLocation classLocation = CodeLocation.ofClass(name);
@@ -384,7 +468,8 @@ public final class PluginIndexer implements Opcodes {
 							methodLocation, CodeLocation.ofClass(event), handlerDetail(handler)));
 				}
 			}
-			detectAccessor(node, method);
+			if (!detectAccessor(node, method))
+				detectDelegate(node, method);
 			try {
 				scanMethod(node, method, methodLocation);
 			} catch (Throwable t) {
@@ -397,7 +482,8 @@ public final class PluginIndexer implements Opcodes {
 		// Most methods do not touch the plugin API at all, so avoid the cost of analysis for those.
 		boolean interesting = false;
 		for (AbstractInsnNode insn : method.instructions) {
-			if ((insn instanceof MethodInsnNode call && INTERESTING_CALLS.contains(call.name)) ||
+			if ((insn instanceof MethodInsnNode call && (INTERESTING_CALLS.contains(call.name)
+					|| (classes.containsKey(call.owner) && call.desc.contains("Ljava/lang/String;")))) ||
 					(insn instanceof TypeInsnNode type && type.getOpcode() == NEW && newBehavior(type.desc) != null)) {
 				interesting = true;
 				break;
@@ -569,6 +655,57 @@ public final class PluginIndexer implements Opcodes {
 			if (path != null)
 				elements.add(new PluginElement(PluginElementKind.CONFIG_KEY, path, here, null, name));
 		}
+
+		// SQL usage
+		if (SQL_METHODS.contains(name) && isSqlOwner(owner) && desc.startsWith("(Ljava/lang/String;")) {
+			String sql = resolveString(flow, flow.argument(call, 0));
+			if (sql != null)
+				recordSqlUse(here, sql);
+		}
+
+		// GUI creation
+		if (name.equals("createInventory") && (owner.equals("org/bukkit/Bukkit") || owner.equals("org/bukkit/Server"))) {
+			String holder = workspaceType(flow, flow.argument(call, 0));
+			if (holder != null) {
+				Type[] args = Type.getArgumentTypes(desc);
+				String rawTitle = args.length >= 3 && "Ljava/lang/String;".equals(args[2].getDescriptor())
+						? resolveString(flow, flow.argument(call, 2))
+						: null;
+				String title = rawTitle == null ? null : COLOR_CODE_PATTERN.matcher(rawTitle).replaceAll("").trim();
+				guiSignals.add(new GuiSignal(holder, title == null || title.isEmpty() ? null : title));
+			}
+		}
+
+		// Subcommand dispatch: Pattern A (args[i].equalsIgnoreCase("reload"))
+		if ((name.equals("equalsIgnoreCase") && desc.equals("(Ljava/lang/String;)Z")) ||
+				(name.equals("equals") && desc.equals("(Ljava/lang/Object;)Z"))) {
+			if (here.memberDescriptor() != null && here.memberDescriptor().contains("[Ljava/lang/String;"))
+				handleSubcommandEquals(flow, here, call);
+		}
+
+		// Subcommand dispatch: Pattern B (Map.put("reload", new ReloadSubCommand()))
+		if (name.equals("put") && desc.equals("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+				&& !owner.equals(here.className())) {
+			String lit = resolveString(flow, flow.argument(call, 0));
+			String targetType = workspaceType(flow, flow.argument(call, 1));
+			if (lit != null && isSubcommandLiteral(lit) && targetType != null && !targetType.equals(here.className()))
+				subcommandDispatches.add(new SubcommandDispatch(here, lit, CodeLocation.ofClass(targetType)));
+		}
+
+		// Plugin string call sites (e.g. message / locale managers)
+		if (classes.containsKey(owner) && !name.startsWith("<")) {
+			Type[] args = Type.getArgumentTypes(desc);
+			for (int i = 0; i < args.length; i++) {
+				if ("Ljava/lang/String;".equals(args[i].getDescriptor())) {
+					String lit = resolveString(flow, flow.argument(call, i));
+					if (lit != null && !lit.isBlank()) {
+						boolean fedToSendMessage = isFedToSendMessage(flow, call);
+						if (fedToSendMessage || looksLikeMessageKey(lit))
+							stringCallSites.add(new StringCallSite(here, CodeLocation.ofMember(owner, name, desc), lit, i, fedToSendMessage));
+					}
+				}
+			}
+		}
 	}
 
 	private void handleSchedule(@Nonnull MethodFlow flow, @Nonnull CodeLocation here, @Nonnull MethodInsnNode call) {
@@ -623,16 +760,16 @@ public final class PluginIndexer implements Opcodes {
 		}
 	}
 
-	private void detectAccessor(@Nonnull ClassNode node, @Nonnull MethodNode method) {
+	private boolean detectAccessor(@Nonnull ClassNode node, @Nonnull MethodNode method) {
 		if (method.name.startsWith("<") || (method.access & ACC_ABSTRACT) != 0)
-			return;
+			return false;
 		List<AbstractInsnNode> code = new ArrayList<>(6);
 		for (AbstractInsnNode insn : method.instructions) {
 			if (insn.getOpcode() < 0)
 				continue; // Labels, line numbers, frames
 			code.add(insn);
 			if (code.size() > 4)
-				return;
+				return false;
 		}
 		boolean isStatic = (method.access & ACC_STATIC) != 0;
 		Type[] args = Type.getArgumentTypes(method.desc);
@@ -661,8 +798,157 @@ public final class PluginIndexer implements Opcodes {
 				kind = AccessorKind.SETTER;
 			}
 		}
-		if (field != null && field.owner.equals(node.name) && declaresField(node, field.name, field.desc))
+		if (field != null && field.owner.equals(node.name) && declaresField(node, field.name, field.desc)) {
 			accessors.add(new Accessor(methodLocation, CodeLocation.ofMember(field.owner, field.name, field.desc), kind));
+			return true;
+		}
+		return false;
+	}
+
+	private void detectDelegate(@Nonnull ClassNode node, @Nonnull MethodNode method) {
+		if (method.name.startsWith("<") || (method.access & (ACC_ABSTRACT | ACC_NATIVE | ACC_BRIDGE | ACC_SYNTHETIC)) != 0)
+			return;
+		MethodInsnNode target = null;
+		int realCount = 0;
+		for (AbstractInsnNode insn : method.instructions) {
+			if (insn.getOpcode() < 0)
+				continue;
+			if (++realCount > 14)
+				return;
+			if (insn instanceof MethodInsnNode call) {
+				if (isTrivialDelegateHelper(call))
+					continue;
+				if (target != null)
+					return;
+				target = call;
+			}
+		}
+		if (target == null)
+			return;
+		if (target.owner.equals(node.name) && target.name.equals(method.name) && target.desc.equals(method.desc))
+			return;
+		boolean inPlugin = classes.containsKey(target.owner);
+		boolean isApiTarget = !inPlugin && isReadableApiOwner(target.owner);
+		if (inPlugin || isApiTarget) {
+			delegates.add(new DelegateCall(
+					CodeLocation.ofMember(node.name, method.name, method.desc),
+					CodeLocation.ofMember(target.owner, target.name, target.desc),
+					isApiTarget));
+		}
+	}
+
+	private static boolean isTrivialDelegateHelper(@Nonnull MethodInsnNode call) {
+		if ("<init>".equals(call.name) || "java/lang/Object".equals(call.owner) || "java/lang/StringBuilder".equals(call.owner))
+			return true;
+		return call.owner.startsWith("java/lang/") && ("valueOf".equals(call.name) || call.name.endsWith("Value"));
+	}
+
+	private static boolean isReadableApiOwner(@Nonnull String owner) {
+		return isApiOwner(owner) || owner.startsWith("java/sql/") || owner.startsWith("javax/sql/")
+				|| owner.startsWith("net/kyori/") || owner.startsWith("net/milkbox/");
+	}
+
+	private static boolean isSqlOwner(@Nonnull String owner) {
+		return "java/sql/Connection".equals(owner) || "java/sql/Statement".equals(owner)
+				|| "java/sql/PreparedStatement".equals(owner) || "javax/sql/DataSource".equals(owner)
+				|| owner.endsWith("Statement");
+	}
+
+	private void recordSqlUse(@Nonnull CodeLocation here, @Nonnull String sql) {
+		Matcher m;
+		if ((m = SQL_CREATE_PATTERN.matcher(sql)).find()) {
+			sqlUses.add(new SqlUse(here, m.group(1), SqlOperation.CREATE));
+		} else if ((m = SQL_SELECT_PATTERN.matcher(sql)).find()) {
+			sqlUses.add(new SqlUse(here, m.group(1), SqlOperation.SELECT));
+		} else if ((m = SQL_INSERT_PATTERN.matcher(sql)).find()) {
+			sqlUses.add(new SqlUse(here, m.group(1), SqlOperation.INSERT));
+		} else if ((m = SQL_UPDATE_PATTERN.matcher(sql)).find()) {
+			sqlUses.add(new SqlUse(here, m.group(1), SqlOperation.UPDATE));
+		} else if ((m = SQL_DELETE_PATTERN.matcher(sql)).find()) {
+			sqlUses.add(new SqlUse(here, m.group(1), SqlOperation.DELETE));
+		}
+	}
+
+	private void handleSubcommandEquals(@Nonnull MethodFlow flow, @Nonnull CodeLocation here, @Nonnull MethodInsnNode call) {
+		String lit = resolveString(flow, flow.argument(call, 0));
+		if (lit == null || !isSubcommandLiteral(lit))
+			return;
+		AbstractInsnNode recv = flow.receiver(call);
+		if (recv instanceof MethodInsnNode toLower && "toLowerCase".equals(toLower.name)
+				&& "java/lang/String".equals(toLower.owner)) {
+			recv = flow.receiver(toLower);
+		}
+		if (recv == null || recv.getOpcode() != AALOAD)
+			return;
+
+		// Look for 'IFEQ skipLabel' right after equals(...)
+		JumpInsnNode branch = null;
+		AbstractInsnNode cursor = call.getNext();
+		for (int i = 0; i < 4 && cursor != null; cursor = cursor.getNext()) {
+			if (cursor.getOpcode() < 0)
+				continue;
+			i++;
+			if (cursor instanceof JumpInsnNode jump && jump.getOpcode() == IFEQ) {
+				branch = jump;
+				break;
+			}
+		}
+		if (branch == null)
+			return;
+
+		LabelNode stop = branch.label;
+		int steps = 0;
+		for (AbstractInsnNode insn = branch.getNext(); insn != null && insn != stop && steps < 16; insn = insn.getNext()) {
+			if (insn.getOpcode() < 0)
+				continue;
+			steps++;
+			if (insn instanceof TypeInsnNode type && type.getOpcode() == NEW
+					&& classes.containsKey(type.desc) && !type.desc.equals(here.className())) {
+				subcommandDispatches.add(new SubcommandDispatch(here, lit, CodeLocation.ofClass(type.desc)));
+				return;
+			}
+			if (insn instanceof MethodInsnNode target && !"<init>".equals(target.name) && classes.containsKey(target.owner)) {
+				subcommandDispatches.add(new SubcommandDispatch(here, lit,
+						CodeLocation.ofMember(target.owner, target.name, target.desc)));
+				return;
+			}
+		}
+	}
+
+	private static boolean isSubcommandLiteral(@Nonnull String lit) {
+		if (lit.length() < 2 || lit.length() > 24)
+			return false;
+		for (int i = 0; i < lit.length(); i++) {
+			char c = lit.charAt(i);
+			if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'))
+				return false;
+		}
+		return true;
+	}
+
+	private static boolean looksLikeMessageKey(@Nonnull String lit) {
+		if (lit.length() < 3 || lit.length() > 64 || lit.indexOf(' ') >= 0)
+			return false;
+		return lit.startsWith("messages.") || lit.startsWith("message.")
+				|| lit.startsWith("lang.") || lit.startsWith("locale.")
+				|| lit.equals("prefix") || lit.contains(".");
+	}
+
+	private static boolean isFedToSendMessage(@Nonnull MethodFlow flow, @Nonnull MethodInsnNode call) {
+		if (!call.desc.endsWith(")Ljava/lang/String;"))
+			return false;
+		AbstractInsnNode cursor = call.getNext();
+		for (int i = 0; i < 16 && cursor != null; cursor = cursor.getNext()) {
+			if (cursor.getOpcode() < 0)
+				continue;
+			i++;
+			if (cursor instanceof MethodInsnNode next &&
+					("sendMessage".equals(next.name) || "broadcastMessage".equals(next.name)) &&
+					flow.argument(next, 0) == call) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -722,15 +1008,39 @@ public final class PluginIndexer implements Opcodes {
 	@Nullable
 	private String key(@Nonnull MethodFlow flow, @Nonnull MethodInsnNode call, int argument, @Nonnull PluginElementKind kind) {
 		AbstractInsnNode origin = flow.argument(call, argument);
+		String value = resolveString(flow, origin);
+		if (value != null && origin instanceof FieldInsnNode field && field.getOpcode() == GETSTATIC
+				&& classes.containsKey(field.owner)) {
+			constantUses.add(new ConstantUse(CodeLocation.ofMember(field.owner, field.name, field.desc), kind, value));
+		}
+		return value;
+	}
+
+	@Nullable
+	private String resolveString(@Nonnull MethodFlow flow, @Nullable AbstractInsnNode origin) {
 		if (origin instanceof LdcInsnNode ldc && ldc.cst instanceof String value)
 			return value;
 		if (origin instanceof FieldInsnNode field && field.getOpcode() == GETSTATIC) {
 			String value = constantStrings.get(field.owner + '.' + field.name);
-			if (value != null && classes.containsKey(field.owner))
-				constantUses.add(new ConstantUse(CodeLocation.ofMember(field.owner, field.name, field.desc), kind, value));
-			return value;
+			if (value != null)
+				return value;
 		}
+		if (useColdSpot && coldSpotResolver != null && origin != null && currentClass != null
+				&& isColdSpotStringCandidate(origin))
+			return coldSpotResolver.resolveString(currentClass, flow.method(), origin);
 		return null;
+	}
+
+	private boolean isColdSpotStringCandidate(@Nonnull AbstractInsnNode origin) {
+		if (origin instanceof FieldInsnNode field && field.getOpcode() == GETSTATIC)
+			return classes.containsKey(field.owner);
+		if (origin instanceof MethodInsnNode call && call.desc.endsWith(")Ljava/lang/String;"))
+			return classes.containsKey(call.owner)
+					|| "java/lang/String".equals(call.owner)
+					|| "java/lang/StringBuilder".equals(call.owner);
+		if (origin.getOpcode() == AALOAD)
+			return true;
+		return origin instanceof TypeInsnNode type && type.getOpcode() == NEW && "java/lang/String".equals(type.desc);
 	}
 
 	@Nullable
@@ -895,13 +1205,15 @@ public final class PluginIndexer implements Opcodes {
 	 * @return The string the method returns, if it only returns a constant.
 	 */
 	@Nullable
-	private static String constantReturn(@Nonnull ClassNode node, @Nonnull String name, @Nonnull String desc) {
+	private String constantReturn(@Nonnull ClassNode node, @Nonnull String name, @Nonnull String desc) {
 		MethodNode method = declared(node, name, desc);
 		if (method == null)
 			return null;
 		for (AbstractInsnNode insn : method.instructions)
 			if (insn.getOpcode() == ARETURN && previousReal(insn) instanceof LdcInsnNode ldc && ldc.cst instanceof String value)
 				return value;
+		if (useColdSpot && coldSpotResolver != null)
+			return coldSpotResolver.resolveConstantReturn(node, method);
 		return null;
 	}
 

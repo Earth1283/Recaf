@@ -37,6 +37,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -47,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /**
  * Recovers the meaning of an obfuscated Minecraft plugin from its use of the server API.
@@ -76,6 +78,7 @@ public class PluginSemanticService implements Service {
 	private final WorkspaceManager workspaceManager;
 	private final MinecraftPluginAnalysisService analysisService;
 	private final InheritanceGraphService graphService;
+	private final Map<Workspace, UnaryOperator<JvmClassInfo>> classOverlays = new IdentityHashMap<>();
 	// Guarded by 'this'. The cached index is volatile so it can be read without waiting on a build.
 	private Workspace trackedWorkspace;
 	private ChangeListener changeListener;
@@ -98,10 +101,19 @@ public class PluginSemanticService implements Service {
 				getIndexAsync(workspace);
 		});
 		workspaceManager.addWorkspaceCloseListener(workspace -> {
+			synchronized (classOverlays) {
+				classOverlays.remove(workspace);
+			}
 			synchronized (this) {
 				if (workspace == trackedWorkspace)
 					untrack();
 			}
+		});
+
+		config.getUseColdSpotResolution().addChangeListener((ob, old, cur) -> {
+			Workspace current = workspaceManager.getCurrent();
+			if (current != null && isTracked(current))
+				onChange(current);
 		});
 
 		// Marking a workspace as a plugin (or not) changes what its index should hold.
@@ -228,6 +240,24 @@ public class PluginSemanticService implements Service {
 	}
 
 	/**
+	 * Registers or clears an optional class overlay (such as {@link software.coley.recaf.services.analysis.plugin.view.PluginViewService}'s
+	 * deobfuscated view) used when indexing the given workspace.
+	 *
+	 * @param workspace
+	 * 		Target workspace.
+	 * @param overlay
+	 * 		Function mapping an original class to its deobfuscated copy (or {@code null} if unchanged), or {@code null} to clear.
+	 */
+	public void setClassOverlay(@Nonnull Workspace workspace, @Nullable UnaryOperator<JvmClassInfo> overlay) {
+		UnaryOperator<JvmClassInfo> previous;
+		synchronized (classOverlays) {
+			previous = overlay == null ? classOverlays.remove(workspace) : classOverlays.put(workspace, overlay);
+		}
+		if (previous != overlay && isTracked(workspace))
+			onChange(workspace);
+	}
+
+	/**
 	 * @param workspace
 	 * 		Workspace containing a plugin as its primary resource.
 	 *
@@ -238,7 +268,12 @@ public class PluginSemanticService implements Service {
 		long start = System.currentTimeMillis();
 		List<MinecraftPluginManifest> manifests = analysisService.findManifests(workspace, workspace.getPrimaryResource())
 				.stream().map(MinecraftPluginAnalysisService.LocatedManifest::manifest).toList();
-		PluginIndex index = PluginIndexer.index(workspace, manifests, config.getSkipShadedLibraries().getValue());
+		UnaryOperator<JvmClassInfo> overlay;
+		synchronized (classOverlays) {
+			overlay = classOverlays.get(workspace);
+		}
+		PluginIndex index = PluginIndexer.index(workspace, manifests, config.getSkipShadedLibraries().getValue(),
+				overlay, config.getUseColdSpotResolution().getValue());
 		logger.debug("Indexed plugin structure in {}ms: {} elements", System.currentTimeMillis() - start, index.elements().size());
 		return index;
 	}

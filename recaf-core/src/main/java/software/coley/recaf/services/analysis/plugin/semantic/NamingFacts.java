@@ -22,9 +22,24 @@ import java.util.Set;
 public record NamingFacts(@Nonnull List<ValueFlow> valueFlows,
                           @Nonnull List<ConstantUse> constantUses,
                           @Nonnull List<Accessor> accessors,
-                          @Nonnull Map<CodeLocation, Set<Behavior>> behaviors) {
+                          @Nonnull Map<CodeLocation, Set<Behavior>> behaviors,
+                          @Nonnull List<SubcommandDispatch> subcommandDispatches,
+                          @Nonnull List<SqlUse> sqlUses,
+                          @Nonnull List<DelegateCall> delegates,
+                          @Nonnull List<StringCallSite> stringCallSites,
+                          @Nonnull List<GuiSignal> guiSignals) {
 	/** Facts with nothing in them. */
-	public static final NamingFacts EMPTY = new NamingFacts(List.of(), List.of(), List.of(), Map.of());
+	public static final NamingFacts EMPTY = new NamingFacts(
+			List.of(), List.of(), List.of(), Map.of(),
+			List.of(), List.of(), List.of(), List.of(), List.of());
+
+	public NamingFacts(@Nonnull List<ValueFlow> valueFlows,
+	                   @Nonnull List<ConstantUse> constantUses,
+	                   @Nonnull List<Accessor> accessors,
+	                   @Nonnull Map<CodeLocation, Set<Behavior>> behaviors) {
+		this(valueFlows, constantUses, accessors, behaviors,
+				List.of(), List.of(), List.of(), List.of(), List.of());
+	}
 
 	/**
 	 * Where a {@link ValueFlow} goes.
@@ -137,4 +152,87 @@ public record NamingFacts(@Nonnull List<ValueFlow> valueFlows,
 			return methodName;
 		}
 	}
+
+	/**
+	 * A subcommand dispatch from a command handler to a subcommand class or method.
+	 *
+	 * @param callerMethod
+	 * 		Command handler method where the dispatch occurs.
+	 * @param literal
+	 * 		Subcommand keyword (e.g. {@code "reload"}).
+	 * @param target
+	 * 		Target subcommand class or handler method.
+	 */
+	public record SubcommandDispatch(@Nonnull CodeLocation callerMethod,
+	                                 @Nonnull String literal,
+	                                 @Nonnull CodeLocation target) {}
+
+	/**
+	 * SQL operations recognized from JDBC statements.
+	 */
+	public enum SqlOperation {
+		CREATE,
+		SELECT,
+		INSERT,
+		UPDATE,
+		DELETE
+	}
+
+	/**
+	 * A SQL query or DDL statement executed in a method.
+	 *
+	 * @param method
+	 * 		Method executing the SQL statement.
+	 * @param tableName
+	 * 		Extracted table name.
+	 * @param operation
+	 * 		Recognized SQL operation.
+	 */
+	public record SqlUse(@Nonnull CodeLocation method,
+	                     @Nonnull String tableName,
+	                     @Nonnull SqlOperation operation) {}
+
+	/**
+	 * A small method that forwards directly to a single target method.
+	 *
+	 * @param method
+	 * 		Delegating method.
+	 * @param targetMethod
+	 * 		Target method being called.
+	 * @param isApiTarget
+	 * 		{@code true} if the target belongs to a readable external/API class rather than a plugin class.
+	 */
+	public record DelegateCall(@Nonnull CodeLocation method,
+	                           @Nonnull CodeLocation targetMethod,
+	                           boolean isApiTarget) {}
+
+	/**
+	 * A call to a plugin method with a constant string key (such as a message or locale lookup).
+	 *
+	 * @param callerMethod
+	 * 		Method making the call.
+	 * @param targetMethod
+	 * 		Called plugin method.
+	 * @param literal
+	 * 		String literal passed as argument.
+	 * @param argIndex
+	 * 		Argument index of the literal.
+	 * @param fedToSendMessage
+	 * 		{@code true} if the return value is passed to {@code sendMessage} or {@code broadcastMessage}.
+	 */
+	public record StringCallSite(@Nonnull CodeLocation callerMethod,
+	                             @Nonnull CodeLocation targetMethod,
+	                             @Nonnull String literal,
+	                             int argIndex,
+	                             boolean fedToSendMessage) {}
+
+	/**
+	 * A GUI / inventory creation signal associated with an {@code InventoryHolder} class.
+	 *
+	 * @param className
+	 * 		Internal name of the holder class.
+	 * @param title
+	 * 		Optional inventory title with color codes stripped.
+	 */
+	public record GuiSignal(@Nonnull String className, @Nullable String title) {}
 }

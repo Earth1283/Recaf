@@ -276,6 +276,60 @@ class PluginViewServiceTest extends TestBase {
 	}
 
 	@Test
+	void deobfuscatedViewReindexesPluginWithSimplifiedBytecode() throws Exception {
+		Workspace workspace = open(false);
+		JvmClassBundle bundle = workspace.getPrimaryResource().getJvmClassBundle();
+		// Add a class whose config key is XOR-obfuscated at the bytecode level, and turn off direct ColdSpot
+		// so only DeobfuscatedView simplification can reveal the config key to PluginSemanticService.
+		String obfuscated = """
+				package a;
+				public class w extends org.bukkit.plugin.java.JavaPlugin {
+					private static String d() {
+						int[] data = new int[] { 'h' ^ 0x11, 'i' ^ 0x11 };
+						char[] out = new char[data.length];
+						for (int i = 0; i < data.length; i++) out[i] = (char) (data[i] ^ 0x11);
+						return new String(out);
+					}
+					public void f(org.bukkit.command.CommandSender sender) {
+						sender.hasPermission(d());
+					}
+				}""";
+		CompilerResult compiled = javac.compile(new JavacArgumentsBuilder()
+				.withClassSources(Map.of("a/w", obfuscated))
+				.withVersionTarget(17).build(), workspace, null);
+		assertTrue(compiled.wasSuccess(), String.valueOf(compiled.getDiagnostics()));
+		compiled.getCompilations().forEach((name, bytecode) -> bundle.put(new JvmClassInfoBuilder(bytecode).build()));
+
+		boolean prevColdSpot = semantic.getServiceConfig().getUseColdSpotResolution().getValue();
+		semantic.getServiceConfig().getUseColdSpotResolution().setValue(false);
+		try {
+			semantic.getIndex(workspace);
+			String before = decompile(CfrDecompiler.NAME, workspace, "a/w");
+			assertFalse(before.contains("Permission: hi"), before);
+
+			config.getDeobfuscatedView().setValue(true);
+			awaitReady(workspace);
+			// Wait for the background index rebuild triggered by setClassOverlay.
+			long deadline = System.currentTimeMillis() + 10_000;
+			String after = "";
+			while (System.currentTimeMillis() < deadline) {
+				after = decompile(CfrDecompiler.NAME, workspace, "a/w");
+				if (after.contains("Permission: hi"))
+					break;
+				Thread.sleep(50);
+			}
+			assertTrue(after.contains("Permission: hi"), "Deobfuscated overlay should feed PluginSemanticService:\n" + after);
+
+			config.getDeobfuscatedView().setValue(false);
+			semantic.getIndex(workspace);
+			String reverted = decompile(CfrDecompiler.NAME, workspace, "a/w");
+			assertFalse(reverted.contains("Permission: hi"), reverted);
+		} finally {
+			semantic.getServiceConfig().getUseColdSpotResolution().setValue(prevColdSpot);
+		}
+	}
+
+	@Test
 	void aReplacedClassFallsBackToItsOwnCode() throws Exception {
 		Workspace workspace = open(true);
 		config.getDeobfuscatedView().setValue(true);

@@ -15,23 +15,37 @@ import java.util.Set;
 /**
  * Immutable provenance DAG node recording which {@link InstructionSite} produced a value
  * and which upstream provenance nodes it depends on.
- *
- * @param origin
- * 		Instruction that produced this value, or {@code null} for synthetic/parameter values.
- * @param dependencies
- * 		Upstream provenance nodes consumed to produce this value.
  */
-public record Provenance(
-		@Nullable InstructionSite origin,
-		@Nonnull List<Provenance> dependencies
-) {
+public final class Provenance {
 	/**
 	 * Empty provenance with no origin and no dependencies.
 	 */
 	public static final Provenance EMPTY = new Provenance(null, List.of());
 
-	public Provenance {
-		dependencies = List.copyOf(dependencies);
+	@Nullable
+	private final InstructionSite origin;
+	@Nonnull
+	private final List<Provenance> dependencies;
+	private final int hash;
+
+	public Provenance(@Nullable InstructionSite origin, @Nonnull List<Provenance> dependencies) {
+		this.origin = origin;
+		this.dependencies = List.copyOf(dependencies);
+		int h = Objects.hashCode(origin);
+		for (Provenance dep : this.dependencies) {
+			h = 31 * h + dep.hash;
+		}
+		this.hash = h;
+	}
+
+	@Nullable
+	public InstructionSite origin() {
+		return origin;
+	}
+
+	@Nonnull
+	public List<Provenance> dependencies() {
+		return dependencies;
 	}
 
 	/**
@@ -67,11 +81,13 @@ public record Provenance(
 	 */
 	@Nonnull
 	public static Provenance merge(@Nonnull Provenance a, @Nonnull Provenance b) {
+		if (a == b)
+			return a;
 		if (a == EMPTY || (a.origin == null && a.dependencies.isEmpty()))
 			return b;
 		if (b == EMPTY || (b.origin == null && b.dependencies.isEmpty()))
 			return a;
-		if (Objects.equals(a, b))
+		if (a.equals(b))
 			return a;
 		return new Provenance(null, List.of(a, b));
 	}
@@ -100,5 +116,47 @@ public record Provenance(
 			}
 		}
 		return sites;
+	}
+
+	@Override
+	public int hashCode() {
+		return hash;
+	}
+
+	@Override
+	public boolean equals(Object o) {
+		if (this == o)
+			return true;
+		if (!(o instanceof Provenance other) || this.hash != other.hash)
+			return false;
+		IdentityHashMap<Provenance, Set<Provenance>> seen = new IdentityHashMap<>();
+		ArrayDeque<Provenance> leftQueue = new ArrayDeque<>();
+		ArrayDeque<Provenance> rightQueue = new ArrayDeque<>();
+		leftQueue.add(this);
+		rightQueue.add(other);
+		while (!leftQueue.isEmpty()) {
+			Provenance a = leftQueue.poll();
+			Provenance b = rightQueue.poll();
+			if (a == b)
+				continue;
+			if (a.hash != b.hash || !Objects.equals(a.origin, b.origin))
+				return false;
+			int size = a.dependencies.size();
+			if (size != b.dependencies.size())
+				return false;
+			Set<Provenance> paired = seen.computeIfAbsent(a, k -> Collections.newSetFromMap(new IdentityHashMap<>()));
+			if (!paired.add(b))
+				continue;
+			for (int i = 0; i < size; i++) {
+				leftQueue.add(a.dependencies.get(i));
+				rightQueue.add(b.dependencies.get(i));
+			}
+		}
+		return true;
+	}
+
+	@Override
+	public String toString() {
+		return "Provenance[origin=" + origin + ", deps=" + dependencies.size() + "]";
 	}
 }

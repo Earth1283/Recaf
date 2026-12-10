@@ -19,7 +19,11 @@ public enum NamingClue {
 	/** What a method does with the API, such as registering listeners. */
 	BEHAVIOR("Behavior"),
 	/** A string passed to the API, such as a config path, permission node, or command name. */
-	STRING_CONSTANT("String constant");
+	STRING_CONSTANT("String constant"),
+	/** A recognized domain pattern, such as a config POJO, SQL repository, or message manager. */
+	PATTERN("Pattern"),
+	/** Inferred by propagation across fields, collections, or delegating methods. */
+	PROPAGATION("Propagation");
 
 	private final String displayName;
 
