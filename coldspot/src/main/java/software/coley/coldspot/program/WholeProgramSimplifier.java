@@ -63,10 +63,12 @@ public final class WholeProgramSimplifier {
 		int staticFieldsFolded = 0;
 		int callsFolded = 0;
 		int branchesAndInsnsPruned = 0;
+		WholeProgramResult finalAnalysis = null;
 
 		for (int iter = 0; iter < iterations; iter++) {
 			WholeProgramResult current = analyzer.analyze(programClasses, explicitRoots);
 			int iterChanges = 0;
+			boolean handlersChanged = false;
 
 			for (ClassNode cn : programClasses) {
 				for (MethodNode mn : cn.methods) {
@@ -99,7 +101,9 @@ public final class WholeProgramSimplifier {
 							continue;
 						}
 					}
+					int handlersBefore = mn.tryCatchBlocks.size();
 					int dce = dcePass.eliminate(cn, mn, res);
+					handlersChanged |= handlersBefore != mn.tryCatchBlocks.size();
 					branchesAndInsnsPruned += dce;
 					iterChanges += dce;
 					if (dce > 0) {
@@ -109,6 +113,10 @@ public final class WholeProgramSimplifier {
 			}
 
 			if (iterChanges == 0) {
+				// Exception handler removals are excluded from the instruction change count.
+				if (!handlersChanged) {
+					finalAnalysis = current;
+				}
 				break;
 			}
 		}
@@ -116,7 +124,7 @@ public final class WholeProgramSimplifier {
 		int deadMethodsRemoved = 0;
 		int deadFieldsRemoved = 0;
 		if (removeDeadMembers) {
-			WholeProgramResult post = analyzer.analyze(programClasses, explicitRoots);
+			WholeProgramResult post = finalAnalysis == null ? analyzer.analyze(programClasses, explicitRoots) : finalAnalysis;
 			for (ClassNode cn : programClasses) {
 				int beforeMethods = cn.methods.size();
 				cn.methods.removeIf(mn -> post.deadMethods().contains(new MethodKey(cn.name, mn.name, mn.desc)));

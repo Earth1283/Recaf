@@ -189,7 +189,7 @@ public interface Workspace extends Closing {
 	 */
 	@Nullable
 	default ClassPathNode findJvmClass(boolean includeInternal, @Nonnull String name) {
-		Queue<Collection<? extends WorkspaceResource>> resourceQueue = new ArrayDeque<>();
+		Queue<Collection<? extends WorkspaceResource>> resourceQueue = null;
 		Collection<? extends WorkspaceResource> resources = getAllResources(includeInternal);
 		do {
 			for (WorkspaceResource resource : resources) {
@@ -205,10 +205,14 @@ public interface Workspace extends Closing {
 					if (classInfo != null)
 						return PathNodes.classPath(this, resource, versionedBundle, classInfo);
 				}
-				// Queue up embedded resources
-				resourceQueue.add(resource.getEmbeddedResources().values());
+				Map<String, WorkspaceFileResource> embedded = resource.getEmbeddedResources();
+				if (!embedded.isEmpty()) {
+					if (resourceQueue == null)
+						resourceQueue = new ArrayDeque<>();
+					resourceQueue.add(embedded.values());
+				}
 			}
-		} while ((resources = resourceQueue.poll()) != null);
+		} while (resourceQueue != null && (resources = resourceQueue.poll()) != null);
 		return null;
 	}
 
@@ -243,7 +247,7 @@ public interface Workspace extends Closing {
 	@Nullable
 	default ClassPathNode findVersionedJvmClass(@Nonnull String name, int version) {
 		// Internal resources don't have versioned classes, so we won't iterate over those.
-		Queue<Collection<? extends WorkspaceResource>> resourceQueue = new ArrayDeque<>();
+		Queue<Collection<? extends WorkspaceResource>> resourceQueue = null;
 		Collection<? extends WorkspaceResource> resources = getAllResources(false);
 		do {
 			for (WorkspaceResource resource : resources) {
@@ -258,10 +262,14 @@ public interface Workspace extends Closing {
 					entry = versionedBundleMap.floorEntry(entry.getKey() - 1);
 				}
 
-				// Queue up embedded resources.
-				resourceQueue.add(resource.getEmbeddedResources().values());
+				Map<String, WorkspaceFileResource> embedded = resource.getEmbeddedResources();
+				if (!embedded.isEmpty()) {
+					if (resourceQueue == null)
+						resourceQueue = new ArrayDeque<>();
+					resourceQueue.add(embedded.values());
+				}
 			}
-		} while ((resources = resourceQueue.poll()) != null);
+		} while (resourceQueue != null && (resources = resourceQueue.poll()) != null);
 		return null;
 	}
 

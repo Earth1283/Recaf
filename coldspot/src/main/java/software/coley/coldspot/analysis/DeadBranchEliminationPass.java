@@ -54,17 +54,19 @@ public final class DeadBranchEliminationPass {
 		List<SwitchRewrite> switchRewrites = new ArrayList<>();
 		for (int i = 0; i < insns.size(); i++) {
 			AbstractInsnNode insn = insns.get(i);
-			InstructionSite site = new InstructionSite(owner.name, method.name, method.desc, i);
-			if (insn instanceof JumpInsnNode ji) {
+			if (insn instanceof JumpInsnNode ji && !result.branchOutcomes().isEmpty()) {
 				int pops = poppedOperandsForConditionalJump(ji.getOpcode());
 				if (pops == 0) {
 					continue;
 				}
+				InstructionSite site = new InstructionSite(owner.name, method.name, method.desc, i);
 				BranchOutcome outcome = result.branchOutcomes().get(site);
 				if (outcome == BranchOutcome.ALWAYS_TAKEN || outcome == BranchOutcome.ALWAYS_FALLTHROUGH) {
 					rewrites.add(new BranchRewrite(ji, outcome, pops));
 				}
-			} else if (insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode) {
+			} else if ((insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode)
+					&& !result.switchTargets().isEmpty()) {
+				InstructionSite site = new InstructionSite(owner.name, method.name, method.desc, i);
 				Set<LabelNode> targets = result.switchTargets().get(site);
 				if (targets != null && targets.size() == 1) {
 					switchRewrites.add(new SwitchRewrite(insn, targets.iterator().next()));
@@ -108,119 +110,86 @@ public final class DeadBranchEliminationPass {
 		}
 
 		boolean[] reachable = new boolean[size];
-		reachable[0] = true;
-
-		boolean changed = true;
-		while (changed) {
-			changed = false;
-			for (int i = 0; i < size; i++) {
-				if (!reachable[i]) {
-					continue;
-				}
-				AbstractInsnNode insn = insns.get(i);
-				int opcode = insn.getOpcode();
-				if (opcode < 0) {
-					if (i + 1 < size && !reachable[i + 1]) {
-						reachable[i + 1] = true;
-						changed = true;
-					}
-					continue;
-				}
-				switch (opcode) {
-					case Opcodes.GOTO -> {
-						int target = labelIndex.get(((JumpInsnNode) insn).label);
-						if (!reachable[target]) {
-							reachable[target] = true;
-							changed = true;
-						}
-					}
+		int[] pending = new int[size];
+		int head = 0;
+		int tail = enqueue(0, reachable, pending, 0);
+		while (head < tail) {
+			while (head < tail) {
+				int index = pending[head++];
+				AbstractInsnNode insn = insns.get(index);
+				switch (insn.getOpcode()) {
+					case Opcodes.GOTO ->
+							tail = enqueue(labelIndex.get(((JumpInsnNode) insn).label), reachable, pending, tail);
 					case Opcodes.IRETURN, Opcodes.LRETURN, Opcodes.FRETURN, Opcodes.DRETURN,
 							Opcodes.ARETURN, Opcodes.RETURN, Opcodes.ATHROW, Opcodes.RET -> {
 						// Terminates linear flow.
 					}
 					case Opcodes.TABLESWITCH -> {
 						TableSwitchInsnNode ts = (TableSwitchInsnNode) insn;
-						for (LabelNode l : ts.labels) {
-							int t = labelIndex.get(l);
-							if (!reachable[t]) {
-								reachable[t] = true;
-								changed = true;
-							}
+						for (LabelNode label : ts.labels) {
+							tail = enqueue(labelIndex.get(label), reachable, pending, tail);
 						}
-						int dt = labelIndex.get(ts.dflt);
-						if (!reachable[dt]) {
-							reachable[dt] = true;
-							changed = true;
-						}
+						tail = enqueue(labelIndex.get(ts.dflt), reachable, pending, tail);
 					}
 					case Opcodes.LOOKUPSWITCH -> {
 						LookupSwitchInsnNode ls = (LookupSwitchInsnNode) insn;
-						for (LabelNode l : ls.labels) {
-							int t = labelIndex.get(l);
-							if (!reachable[t]) {
-								reachable[t] = true;
-								changed = true;
-							}
+						for (LabelNode label : ls.labels) {
+							tail = enqueue(labelIndex.get(label), reachable, pending, tail);
 						}
-						int dt = labelIndex.get(ls.dflt);
-						if (!reachable[dt]) {
-							reachable[dt] = true;
-							changed = true;
-						}
+						tail = enqueue(labelIndex.get(ls.dflt), reachable, pending, tail);
 					}
 					default -> {
 						if (insn instanceof JumpInsnNode ji) {
-							int t = labelIndex.get(ji.label);
-							if (!reachable[t]) {
-								reachable[t] = true;
-								changed = true;
-							}
+							tail = enqueue(labelIndex.get(ji.label), reachable, pending, tail);
 						}
-						if (i + 1 < size && !reachable[i + 1]) {
-							reachable[i + 1] = true;
-							changed = true;
+						if (index + 1 < size) {
+							tail = enqueue(index + 1, reachable, pending, tail);
 						}
 					}
 				}
 			}
 
+			// Newly reached exception handlers can in turn reach other protected regions.
 			for (TryCatchBlockNode tcb : method.tryCatchBlocks) {
 				int start = labelIndex.get(tcb.start);
 				int end = labelIndex.get(tcb.end);
 				int handler = labelIndex.get(tcb.handler);
 				if (!reachable[handler] && hasReachableInsn(reachable, insns, start, end)) {
-					reachable[handler] = true;
-					changed = true;
+					tail = enqueue(handler, reachable, pending, tail);
 				}
 			}
 		}
 
-		int removed = 0;
-		List<AbstractInsnNode> toRemove = new ArrayList<>();
-		for (int i = 0; i < size; i++) {
-			if (!reachable[i]) {
-				AbstractInsnNode insn = insns.get(i);
-				if (insn.getOpcode() >= 0) {
-					toRemove.add(insn);
-				}
-			}
-		}
-		for (AbstractInsnNode insn : toRemove) {
-			insns.remove(insn);
-			removed++;
-		}
-
+		// Check protected regions before deleting instructions so the reachability indices still match.
 		Iterator<TryCatchBlockNode> tcbIt = method.tryCatchBlocks.iterator();
 		while (tcbIt.hasNext()) {
 			TryCatchBlockNode tcb = tcbIt.next();
-			Integer start = labelIndex.get(tcb.start);
-			Integer end = labelIndex.get(tcb.end);
-			if (start != null && end != null && !hasReachableInsn(reachable, insns, start, end)) {
+			int start = labelIndex.get(tcb.start);
+			int end = labelIndex.get(tcb.end);
+			if (!hasReachableInsn(reachable, insns, start, end)) {
 				tcbIt.remove();
 			}
 		}
 
+		int removed = 0;
+		int index = 0;
+		for (AbstractInsnNode insn = insns.getFirst(); insn != null; index++) {
+			AbstractInsnNode next = insn.getNext();
+			if (!reachable[index] && insn.getOpcode() >= 0) {
+				insns.remove(insn);
+				removed++;
+			}
+			insn = next;
+		}
 		return removed;
+	}
+
+	private static int enqueue(int index, boolean[] reachable, int[] pending, int tail) {
+		if (!reachable[index]) {
+			reachable[index] = true;
+			pending[tail++] = index;
+		}
+		return tail;
 	}
 
 	private static boolean hasReachableInsn(

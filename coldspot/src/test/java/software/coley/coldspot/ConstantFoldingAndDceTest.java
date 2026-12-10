@@ -6,10 +6,13 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.util.CheckClassAdapter;
 import software.coley.coldspot.analysis.ConstantFoldingPass;
 import software.coley.coldspot.analysis.DeadBranchEliminationPass;
@@ -144,6 +147,43 @@ class ConstantFoldingAndDceTest {
 		HeapObject obj = postResult.finalHeap().getObject(ref.heapId());
 		assertThat(obj).isInstanceOf(HeapObject.HeapString.class);
 		assertThat(((HeapObject.HeapString) obj).value()).isEqualTo("LIVE_BRANCH_RESULT");
+	}
+
+	@Test
+	void preservesReachableHandlersAfterPruningEarlierInstructions() {
+		ClassNode owner = new ClassNode();
+		owner.name = "Example";
+		MethodNode method = new MethodNode(Opcodes.ACC_STATIC, "run", "()V", null, null);
+		LabelNode liveStart = new LabelNode();
+		LabelNode liveEnd = new LabelNode();
+		LabelNode liveHandler = new LabelNode();
+		LabelNode deadStart = new LabelNode();
+		LabelNode deadEnd = new LabelNode();
+		LabelNode deadHandler = new LabelNode();
+		method.instructions.add(new JumpInsnNode(Opcodes.GOTO, liveStart));
+		method.instructions.add(deadStart);
+		method.instructions.add(new InsnNode(Opcodes.NOP));
+		method.instructions.add(deadEnd);
+		method.instructions.add(deadHandler);
+		method.instructions.add(new InsnNode(Opcodes.POP));
+		method.instructions.add(new InsnNode(Opcodes.RETURN));
+		method.instructions.add(liveStart);
+		method.instructions.add(new InsnNode(Opcodes.NOP));
+		method.instructions.add(liveEnd);
+		method.instructions.add(new InsnNode(Opcodes.RETURN));
+		method.instructions.add(liveHandler);
+		InsnNode handlerPop = new InsnNode(Opcodes.POP);
+		method.instructions.add(handlerPop);
+		method.instructions.add(new InsnNode(Opcodes.RETURN));
+
+		TryCatchBlockNode liveBlock = new TryCatchBlockNode(liveStart, liveEnd, liveHandler, null);
+		method.tryCatchBlocks.add(liveBlock);
+		method.tryCatchBlocks.add(new TryCatchBlockNode(deadStart, deadEnd, deadHandler, null));
+
+		ExecutionResult result = new ColdSpotVm(new MapClassResolver()).analyzeMethod(owner, method);
+		assertThat(new DeadBranchEliminationPass().eliminate(owner, method, result)).isEqualTo(3);
+		assertThat(method.tryCatchBlocks).containsExactly(liveBlock);
+		assertThat(toList(method)).contains(handlerPop);
 	}
 
 	@Test
