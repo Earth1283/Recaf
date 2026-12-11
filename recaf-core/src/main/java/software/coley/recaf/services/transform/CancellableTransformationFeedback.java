@@ -6,7 +6,7 @@ package software.coley.recaf.services.transform;
  * @author Matt Coley
  */
 public class CancellableTransformationFeedback implements TransformationFeedback {
-	private boolean cancelled;
+	private volatile boolean cancelled;
 
 	/**
 	 * Mark transformation as cancelled.

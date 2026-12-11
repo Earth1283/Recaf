@@ -75,6 +75,7 @@ import software.coley.recaf.services.decompile.DecompilerManager;
 import software.coley.recaf.services.decompile.JvmDecompiler;
 import software.coley.recaf.services.info.association.FileTypeSyntaxAssociationService;
 import software.coley.recaf.services.navigation.Actions;
+import software.coley.recaf.services.transform.CancellableTransformationFeedback;
 import software.coley.recaf.services.transform.ClassTransformer;
 import software.coley.recaf.services.transform.CollectionTransformer;
 import software.coley.recaf.services.transform.JvmClassTransformer;
@@ -795,12 +796,12 @@ public class DeobfuscationWindow extends RecafStage {
 			if (newFeedback != null) {
 				// Basic progress bar + labels to display the active transformer and pass progress.
 				Button cancel = new ActionButton(CarbonIcons.CLOSE, Lang.getBinding("dialog.cancel"), newFeedback::cancel).once();
-				Label transformerLabel = new Label("Preparing...");
+				Label transformerLabel = new Label(Lang.get("deobf.progress.preparing"));
 				transformerLabel.getStyleClass().add(Styles.TEXT_SUBTLE);
 				transformerLabel.setMaxWidth(360);
 				Label label = new Label();
 				label.setMinWidth(220);
-				ProgressBar progressBar = new ProgressBar(0);
+				ProgressBar progressBar = new ProgressBar(ProgressBar.INDETERMINATE_PROGRESS);
 				progressBar.setMinWidth(340);
 
 				// Manually sizing the controls above is easier than messing with auto-sizing.
@@ -822,27 +823,37 @@ public class DeobfuscationWindow extends RecafStage {
 					long lastUpdate = 0;
 
 					@Override
-					public void update() {
+					public synchronized void update(boolean immediate) {
 						long now = System.currentTimeMillis();
-						if (now - lastUpdate > 100) {
+						if (immediate || now - lastUpdate > 100) {
 							lastUpdate = now;
 							FxThreadUtil.run(() -> {
+								JvmClassTransformer settingUp = newFeedback.settingUp;
+								if (settingUp != null) {
+									progressBar.setProgress(ProgressBar.INDETERMINATE_PROGRESS);
+									transformerLabel.setText(Lang.get("deobf.progress.setting-up")
+											.formatted(transformerDisplayName(settingUp.getClass())));
+									label.setText("");
+									return;
+								}
+								ClassTransformer currentTransformer = newFeedback.currentTransformer;
+								if (currentTransformer == null)
+									return;
 								int classes = newFeedback.classesVisited.size();
 								int maxClasses = Math.max(1, newFeedback.maxClasses);
 								int tIdx = Math.max(1, newFeedback.transformerIndex);
 								int tTotal = Math.max(tIdx, newFeedback.totalTransformers);
 								double passProgress = ((tIdx - 1) + Math.min(1.0, (double) classes / maxClasses)) / tTotal;
 								progressBar.setProgress(passProgress);
-								ClassTransformer ct = newFeedback.currentTransformer;
-								transformerLabel.setText(ct == null
-										? "Transformer " + tIdx + " / " + tTotal
-										: "Transformer (" + tIdx + "/" + tTotal + "): " + ct.identifier());
+								transformerLabel.setText("Transformer (" + tIdx + "/" + tTotal + "): "
+										+ currentTransformer.identifier());
 								label.setText("Pass " + newFeedback.currentPass + " \u00b7 " + classes + " / " + maxClasses);
 							});
 						}
 					}
 				};
 				modal.show(new Group(content));
+				newFeedback.observer.update(true);
 			} else {
 				// Detach the finished observer and hide the overlay.
 				if (oldFeedback != null)
@@ -1835,7 +1846,7 @@ public class DeobfuscationWindow extends RecafStage {
 	/**
 	 * Transformation feedback that tracks all classes transformed for progress reporting.
 	 */
-	private class FullFeedback implements TransformationFeedback {
+	private class FullFeedback extends CancellableTransformationFeedback {
 		private final Set<ClassBundle<?>> targetBundles = Collections.newSetFromMap(new IdentityHashMap<>());
 		private final Set<String> classesVisited = Collections.newSetFromMap(new ConcurrentHashMap<>());
 		private final BiPredicate<ClassTransformer, ClassInfo> scope = fullScope();
@@ -1844,23 +1855,17 @@ public class DeobfuscationWindow extends RecafStage {
 		private int transformerIndex;
 		private int currentPass;
 		private int maxClasses;
-		private boolean cancelled;
-		private FeedbackObserver observer;
+		private volatile JvmClassTransformer settingUp;
+		private volatile FeedbackObserver observer;
 
 		private FullFeedback(int totalTransformers) {
 			this.totalTransformers = Math.max(1, totalTransformers);
 		}
 
-		/**
-		 * Requests cancellation of the running transformation.
-		 */
-		public void cancel() {
-			cancelled = true;
-		}
-
 		@Override
-		public boolean hasRequestedCancellation() {
-			return cancelled;
+		public void onTransformerSetup(@Nonnull JvmClassTransformer transformer) {
+			settingUp = transformer;
+			updateObserver(true);
 		}
 
 		@Override
@@ -1885,8 +1890,8 @@ public class DeobfuscationWindow extends RecafStage {
 					currentTransformer = transformer;
 					transformerIndex++;
 					classesVisited.clear();
-					if (observer != null)
-						observer.update();
+					settingUp = null;
+					updateObserver(true);
 				}
 			}
 		}
@@ -1925,12 +1930,17 @@ public class DeobfuscationWindow extends RecafStage {
 			classesVisited.add(classInfo.getName());
 
 			// Notify observer of progress.
-			if (observer != null)
-				observer.update();
+			updateObserver(false);
+		}
+
+		private void updateObserver(boolean immediate) {
+			FeedbackObserver currentObserver = observer;
+			if (currentObserver != null)
+				currentObserver.update(immediate);
 		}
 
 		interface FeedbackObserver {
-			void update();
+			void update(boolean immediate);
 		}
 	}
 

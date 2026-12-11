@@ -97,12 +97,20 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 		if (!context.getParameters().getBoolean(KEY_WHOLE_PROGRAM, DEFAULT_WHOLE_PROGRAM)) {
 			return;
 		}
+		if (!context.getParameters().getBoolean(KEY_FOLD_CALLS, DEFAULT_FOLD_CALLS)
+				&& !context.getParameters().getBoolean(KEY_ELIMINATE_DEAD_BRANCHES, DEFAULT_ELIMINATE_DEAD_BRANCHES)
+				&& !context.getParameters().getBoolean(KEY_REMOVE_DEAD_METHODS, DEFAULT_REMOVE_DEAD_METHODS)) {
+			return;
+		}
 		JvmClassBundle primaryBundle = workspace.getPrimaryResource().getJvmClassBundle();
 		if (primaryBundle.size() == 0 || primaryBundle.size() > MAX_WHOLE_PROGRAM_CLASSES) {
 			return;
 		}
 		Map<String, ClassNode> programNodes = new HashMap<>(primaryBundle.size() * 2);
 		for (JvmClassInfo classInfo : primaryBundle.values()) {
+			if (context.isCancellationRequested()) {
+				return;
+			}
 			ClassNode cn = context.getNode(primaryBundle, classInfo);
 			programNodes.put(cn.name, cn);
 		}
@@ -111,7 +119,7 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 		ClassResolver resolver = new WholeProgramClassResolver(context, programNodes);
 		WholeProgramAnalyzer analyzer = new WholeProgramAnalyzer(
 				resolver, config, Math.max(WholeProgramAnalyzer.DEFAULT_MAX_IPCP_WAVES, maxIterations * 2));
-		wholeProgramResult = analyzer.analyze(programNodes.values());
+		wholeProgramResult = analyzer.analyzeSummary(programNodes.values(), context::isCancellationRequested);
 	}
 
 	@Override

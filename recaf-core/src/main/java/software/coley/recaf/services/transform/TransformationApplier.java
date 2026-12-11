@@ -31,6 +31,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -246,10 +247,16 @@ public class TransformationApplier {
 		ResourcePathNode resourcePath = PathNodes.resourcePath(workspace, resource);
 		JvmTransformerContext context = new JvmTransformerContext(workspace, resource, transformers, parameters);
 		context.setDropFaultyClasses(dropFaultyClasses);
+		context.setCancellationCheck(feedback::hasRequestedCancellation);
 		for (JvmClassTransformer transformer : transformers) {
+			if (feedback.hasRequestedCancellation())
+				break;
+			feedback.onTransformerSetup(transformer);
 			try {
 				transformer.setup(context, workspace);
 			} catch (Throwable t) {
+				if (t instanceof CancellationException && feedback.hasRequestedCancellation())
+					break;
 				// If setup fails, abort the transformation.
 				String message = "Transformer '" + transformer.identifier() + "' failed on setup";
 				logger.error(message, t);
@@ -267,11 +274,12 @@ public class TransformationApplier {
 
 		// Run the phase, repeating passes until no work is done or the max pass count is reached.
 		int finalPass = 0;
-		TransformationPhaseResult.Status status = null;
+		TransformationPhaseResult.Status status =
+				feedback.hasRequestedCancellation() ? TransformationPhaseResult.Status.CANCELLED : null;
 		try (ExecutorService service = transformApplyConfig.doParallelize().getValue() ?
 				ThreadPoolFactory.newFixedThreadPool("transform-apply") :
 				ThreadPoolFactory.newSingleThreadExecutor("transform-apply")) {
-			for (int pass = 1; pass <= Math.max(1, maxPasses); pass++) {
+			for (int pass = 1; status == null && pass <= Math.max(1, maxPasses); pass++) {
 				finalPass = pass;
 				AtomicBoolean anyWorkDone = new AtomicBoolean(false);
 				List<JvmClassTransformer> prunedTransformers = new ArrayList<>();

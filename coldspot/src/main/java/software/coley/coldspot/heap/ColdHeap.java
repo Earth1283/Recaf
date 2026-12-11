@@ -8,34 +8,72 @@ import software.coley.coldspot.value.Provenance;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
  * Sandboxed virtual heap for ColdSpot execution.
  */
 public final class ColdHeap {
+	private static final StaticConstants NO_CONSTANTS = new StaticConstants(Map.of(), Map.of());
+	private final StaticConstants constants;
 	private final Map<Integer, HeapObject> objects;
 	private final Map<FieldKey, ColdValue> staticFields;
 	private final Set<String> initializedClasses;
 	private int nextId;
 
 	public ColdHeap() {
-		this.objects = new HashMap<>();
-		this.staticFields = new HashMap<>();
-		this.initializedClasses = new HashSet<>();
-		this.nextId = 1;
+		this(NO_CONSTANTS, new HashMap<>(), new HashMap<>(), new HashSet<>(), 1);
 	}
 
 	private ColdHeap(
+			@Nonnull StaticConstants constants,
 			@Nonnull Map<Integer, HeapObject> objects,
 			@Nonnull Map<FieldKey, ColdValue> staticFields,
 			@Nonnull Set<String> initializedClasses,
 			int nextId
 	) {
+		this.constants = constants;
 		this.objects = objects;
 		this.staticFields = staticFields;
 		this.initializedClasses = initializedClasses;
 		this.nextId = nextId;
+	}
+
+	/**
+	 * Creates a heap seeded with static constants whose storage can be shared by copies of the heap.
+	 * Writes to fields and replacements of seeded strings are local to each heap.
+	 *
+	 * @param values
+	 * 		Initial numeric and string constants indexed by field.
+	 * @return Heap with the supplied static constants.
+	 */
+	@Nonnull
+	public static ColdHeap withStaticConstants(@Nonnull Map<FieldKey, Object> values) {
+		if (values.isEmpty()) {
+			return new ColdHeap();
+		}
+		Map<FieldKey, ColdValue> fields = new HashMap<>();
+		Map<Integer, HeapObject> strings = new HashMap<>();
+		int nextId = 1;
+		for (Map.Entry<FieldKey, Object> entry : values.entrySet()) {
+			ColdValue value = switch (entry.getValue()) {
+				case Integer i -> new ColdValue.ConcreteInt(i, Provenance.EMPTY);
+				case Long l -> new ColdValue.ConcreteLong(l, Provenance.EMPTY);
+				case Float f -> new ColdValue.ConcreteFloat(f, Provenance.EMPTY);
+				case Double d -> new ColdValue.ConcreteDouble(d, Provenance.EMPTY);
+				case String s -> {
+					int id = nextId++;
+					strings.put(id, new HeapObject.HeapString(id, s));
+					yield new ColdValue.ObjectRef(id, "java/lang/String", Provenance.EMPTY);
+				}
+				default -> null;
+			};
+			if (value != null) {
+				fields.put(Objects.requireNonNull(entry.getKey()), value);
+			}
+		}
+		return new ColdHeap(new StaticConstants(fields, strings), new HashMap<>(), new HashMap<>(), new HashSet<>(), nextId);
 	}
 
 	/**
@@ -91,12 +129,17 @@ public final class ColdHeap {
 
 	@Nullable
 	public HeapObject getObject(int heapId) {
-		return objects.get(heapId);
+		HeapObject object = objects.get(heapId);
+		return object != null ? object : constants.strings().get(heapId);
 	}
 
 	@Nonnull
 	public ColdValue getStaticField(@Nonnull FieldKey key) {
-		return staticFields.getOrDefault(key, defaultValueForDesc(key.desc()));
+		ColdValue value = staticFields.get(key);
+		if (value == null) {
+			value = constants.fields().get(key);
+		}
+		return value != null ? value : defaultValueForDesc(key.desc());
 	}
 
 	public void putStaticField(@Nonnull FieldKey key, @Nonnull ColdValue value) {
@@ -129,6 +172,7 @@ public final class ColdHeap {
 			copiedObjects.put(entry.getKey(), entry.getValue().copy());
 		}
 		return new ColdHeap(
+				constants,
 				copiedObjects,
 				new HashMap<>(staticFields),
 				new HashSet<>(initializedClasses),
@@ -149,4 +193,6 @@ public final class ColdHeap {
 			default -> new ColdValue.NullRef(Provenance.EMPTY);
 		};
 	}
+
+	private record StaticConstants(Map<FieldKey, ColdValue> fields, Map<Integer, HeapObject> strings) {}
 }

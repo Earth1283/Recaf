@@ -47,6 +47,7 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -64,6 +65,7 @@ public class JvmTransformerContext extends AbstractTransformerContext<JvmClassTr
 	private Supplier<GetStaticLookup> getStaticLookupSupplier = BasicGetStaticLookup::new;
 	private Supplier<InvokeVirtualLookup> invokeVirtualLookupSupplier = BasicInvokeVirtualLookup::new;
 	private Supplier<InvokeStaticLookup> invokeStaticLookupSupplier = BasicInvokeStaticLookup::new;
+	private BooleanSupplier cancellationCheck = () -> false;
 	private boolean reuseConstantPool = true;
 	private boolean dropFaultyClasses;
 
@@ -115,6 +117,17 @@ public class JvmTransformerContext extends AbstractTransformerContext<JvmClassTr
 		// We will use aggregated mappings for the reverse-mapping utility it offers.
 		// Some transformers that aim to provide mappings will find this very handy.
 		mappings = new AggregatedMappings(workspace);
+	}
+
+	void setCancellationCheck(@Nonnull BooleanSupplier cancellationCheck) {
+		this.cancellationCheck = cancellationCheck;
+	}
+
+	/**
+	 * @return Whether the caller has requested that the transformation stop.
+	 */
+	public boolean isCancellationRequested() {
+		return cancellationCheck.getAsBoolean();
 	}
 
 	/**

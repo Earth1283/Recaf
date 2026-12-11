@@ -2,6 +2,8 @@ package software.coley.coldspot;
 
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.Type;
+import software.coley.coldspot.heap.ColdHeap;
+import software.coley.coldspot.heap.FieldKey;
 import software.coley.coldspot.heap.HeapObject;
 import software.coley.coldspot.value.ColdValue;
 import software.coley.coldspot.value.Provenance;
@@ -12,10 +14,30 @@ import software.coley.coldspot.vm.MapClassResolver;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ColdSpotInterpreterTest {
+
+	@Test
+	void seededConstantsAreIsolatedAcrossHeapCopies() {
+		FieldKey tag = new FieldKey("Example", "TAG", "Ljava/lang/String;");
+		FieldKey number = new FieldKey("Example", "NUMBER", "I");
+		ColdHeap initial = ColdHeap.withStaticConstants(Map.of(tag, "original", number, 7));
+		ColdHeap path = initial.copy();
+		ColdValue.ObjectRef tagRef = (ColdValue.ObjectRef) path.getStaticField(tag);
+
+		assertThat(path.newString("new").id()).isGreaterThan(tagRef.heapId());
+		path.replaceObject(tagRef.heapId(), new HeapObject.HeapString(tagRef.heapId(), "changed"));
+		path.putStaticField(number, new ColdValue.ConcreteInt(42, Provenance.EMPTY));
+
+		ColdHeap fork = path.copy();
+		assertThat(fork.getObject(tagRef.heapId())).isEqualTo(new HeapObject.HeapString(tagRef.heapId(), "changed"));
+		assertThat(fork.getStaticField(number)).isEqualTo(new ColdValue.ConcreteInt(42, Provenance.EMPTY));
+		assertThat(initial.getObject(tagRef.heapId())).isEqualTo(new HeapObject.HeapString(tagRef.heapId(), "original"));
+		assertThat(initial.getStaticField(number)).isEqualTo(new ColdValue.ConcreteInt(7, Provenance.EMPTY));
+	}
 
 	static class SampleFixtures {
 		private static final int[] TABLE = new int[4];

@@ -27,6 +27,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -53,6 +54,40 @@ class TransformationApplierTest extends TestBase {
 		} catch (IOException e) {
 			throw new RuntimeException("Failed to read input class for transformer test", e);
 		}
+	}
+
+	@Test
+	void reportsSetupAndStopsThePhaseWhenSetupIsCancelled() throws TransformationException {
+		JvmTransformerA transformerA = spy(new JvmTransformerA());
+		JvmTransformerB transformerB = spy(new JvmTransformerB());
+		Map<Class<? extends JvmClassTransformer>, Supplier<JvmClassTransformer>> map = new IdentityHashMap<>();
+		map.put(JvmTransformerA.class, () -> transformerA);
+		map.put(JvmTransformerB.class, () -> transformerB);
+		TransformationApplier applier = new TransformationApplier(new TransformationManager(map), config,
+				inheritanceGraph, mappingApplier, workspace);
+		List<JvmClassTransformer> preparing = new ArrayList<>();
+		CancellableTransformationFeedback feedback = new CancellableTransformationFeedback() {
+			@Override
+			public void onTransformerSetup(@Nonnull JvmClassTransformer transformer) {
+				preparing.add(transformer);
+			}
+		};
+		doAnswer(invocation -> {
+			assertEquals(List.of(transformerA), preparing);
+			JvmTransformerContext context = invocation.getArgument(0);
+			feedback.cancel();
+			assertTrue(context.isCancellationRequested());
+			throw new CancellationException();
+		}).when(transformerA).setup(any(), same(workspace));
+
+		TransformationPlan plan = new TransformationPlan(List.of(
+				new TransformationPhase("setup", 1, JvmTransformerA.class, JvmTransformerB.class)));
+		TransformationPhaseResult phase = applier.transformJvm(plan, feedback).phaseResults().getFirst();
+
+		assertEquals(TransformationPhaseResult.Status.CANCELLED, phase.status());
+		assertEquals(0, phase.passes());
+		verify(transformerB, never()).setup(any(), any());
+		verify(transformerA, never()).transform(any(), any(), any(), any(), any());
 	}
 
 	@Test

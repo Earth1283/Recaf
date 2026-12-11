@@ -10,6 +10,7 @@ import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
+import software.coley.coldspot.heap.ColdHeap;
 import software.coley.coldspot.heap.FieldKey;
 import software.coley.coldspot.heap.HeapObject;
 import software.coley.coldspot.value.ColdValue;
@@ -27,6 +28,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.function.BooleanSupplier;
 
 /**
  * Performs cross-program (whole-program) ColdSpot analysis:
@@ -64,9 +67,34 @@ public final class WholeProgramAnalyzer {
 			@Nonnull Collection<ClassNode> programClasses,
 			@Nullable Set<MethodKey> explicitRoots
 	) {
+		return analyze(programClasses, explicitRoots, true, () -> false);
+	}
+
+	/**
+	 * Computes whole-program facts without collecting per-instruction execution results.
+	 *
+	 * @param programClasses
+	 * 		Classes in the program.
+	 * @param cancelled
+	 * 		Whether to stop analyzing the program.
+	 * @return Whole-program facts with an empty {@link WholeProgramResult#methodResults()}.
+	 * @throws CancellationException
+	 * 		If cancellation is requested during analysis.
+	 */
+	@Nonnull
+	public WholeProgramResult analyzeSummary(@Nonnull Collection<ClassNode> programClasses,
+	                                         @Nonnull BooleanSupplier cancelled) {
+		return analyze(programClasses, null, false, cancelled);
+	}
+
+	@Nonnull
+	private WholeProgramResult analyze(@Nonnull Collection<ClassNode> programClasses,
+	                                    @Nullable Set<MethodKey> explicitRoots, boolean collectMethodResults,
+	                                    @Nonnull BooleanSupplier cancelled) {
 		Map<String, ClassNode> classMap = new LinkedHashMap<>();
 		Map<MethodKey, MethodNode> methodMap = new LinkedHashMap<>();
 		for (ClassNode cn : programClasses) {
+			checkCancellation(cancelled);
 			classMap.put(cn.name, cn);
 			for (MethodNode mn : cn.methods) {
 				methodMap.put(new MethodKey(cn.name, mn.name, mn.desc), mn);
@@ -83,6 +111,7 @@ public final class WholeProgramAnalyzer {
 
 		for (ClassNode cn : programClasses) {
 			for (MethodNode mn : cn.methods) {
+				checkCancellation(cancelled);
 				MethodKey mKey = new MethodKey(cn.name, mn.name, mn.desc);
 				Set<MethodKey> calls = new LinkedHashSet<>();
 				Set<FieldKey> reads = new LinkedHashSet<>();
@@ -130,8 +159,9 @@ public final class WholeProgramAnalyzer {
 		}
 
 		// 2. Extract effectively-final static field constants
-		ColdSpotVm vm = new ColdSpotVm(resolver, config);
-		Map<FieldKey, Object> constantStaticFields = computeConstantStaticFields(programClasses, vm, mutatedStaticFields);
+		ColdSpotVm vm = new ColdSpotVm(resolver, config, collectMethodResults);
+		Map<FieldKey, Object> constantStaticFields = computeConstantStaticFields(programClasses, vm, mutatedStaticFields, cancelled);
+		ColdHeap initialHeap = ColdHeap.withStaticConstants(constantStaticFields);
 
 		// 3. Classify roots vs internal specializable/prunable methods
 		Set<MethodKey> roots = new LinkedHashSet<>();
@@ -164,12 +194,14 @@ public final class WholeProgramAnalyzer {
 
 		// 4. Pass 1: Analyze all non-<clinit> methods with TOP args + constantStaticFields
 		Map<MethodKey, ExecutionResult> methodResults = new LinkedHashMap<>();
+		Map<MethodKey, Set<MethodKey>> observedCalls = new HashMap<>();
 		Set<MethodKey> truncatedMethods = new LinkedHashSet<>();
 		Map<MethodKey, ObservedCallArgs> joinedCallArgs = new HashMap<>();
 		Set<MethodKey> calledByTruncated = new HashSet<>();
 
 		for (ClassNode cn : programClasses) {
 			for (MethodNode mn : cn.methods) {
+				checkCancellation(cancelled);
 				MethodKey key = new MethodKey(cn.name, mn.name, mn.desc);
 				if (!isAnalyzable(mn)) {
 					if (!"<clinit>".equals(mn.name) && (mn.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0) {
@@ -178,12 +210,16 @@ public final class WholeProgramAnalyzer {
 					}
 					continue;
 				}
-				ExecutionResult res = vm.analyzeMethod(cn, mn, null, constantStaticFields);
-				methodResults.put(key, res);
+				ExecutionResult res = vm.analyzeMethodWithHeap(cn, mn, null, initialHeap.copy());
+				if (collectMethodResults) {
+					methodResults.put(key, res);
+				}
 				if (res.truncatedByBudget()) {
+					observedCalls.remove(key);
 					truncatedMethods.add(key);
 					calledByTruncated.addAll(syntacticCalls.getOrDefault(key, Set.of()));
 				} else {
+					observedCalls.put(key, res.calledMethods());
 					for (Map.Entry<MethodKey, ObservedCallArgs> callEntry : res.observedCallArgs().entrySet()) {
 						joinedCallArgs.merge(callEntry.getKey(), callEntry.getValue(), ObservedCallArgs::join);
 					}
@@ -197,6 +233,7 @@ public final class WholeProgramAnalyzer {
 			boolean anyWaveUpdate = false;
 			Map<MethodKey, ObservedCallArgs> nextWaveArgs = new HashMap<>(joinedCallArgs);
 			for (MethodKey key : internalMethods) {
+				checkCancellation(cancelled);
 				if (calledByTruncated.contains(key)) {
 					continue;
 				}
@@ -213,13 +250,17 @@ public final class WholeProgramAnalyzer {
 					continue;
 				}
 				specializedArguments.put(key, obs);
-				ExecutionResult specialized = vm.analyzeMethod(cn, mn, obs, constantStaticFields);
-				methodResults.put(key, specialized);
+				ExecutionResult specialized = vm.analyzeMethodWithHeap(cn, mn, obs, initialHeap.copy());
+				if (collectMethodResults) {
+					methodResults.put(key, specialized);
+				}
 				anyWaveUpdate = true;
 				if (specialized.truncatedByBudget()) {
+					observedCalls.remove(key);
 					truncatedMethods.add(key);
 					calledByTruncated.addAll(syntacticCalls.getOrDefault(key, Set.of()));
 				} else {
+					observedCalls.put(key, specialized.calledMethods());
 					for (Map.Entry<MethodKey, ObservedCallArgs> callEntry : specialized.observedCallArgs().entrySet()) {
 						nextWaveArgs.merge(callEntry.getKey(), callEntry.getValue(), ObservedCallArgs::join);
 					}
@@ -235,6 +276,7 @@ public final class WholeProgramAnalyzer {
 		Set<MethodKey> reachableMethods = new LinkedHashSet<>();
 		ArrayDeque<MethodKey> queue = new ArrayDeque<>(roots);
 		while (!queue.isEmpty()) {
+			checkCancellation(cancelled);
 			MethodKey cur = queue.poll();
 			if (!reachableMethods.add(cur)) {
 				continue;
@@ -251,10 +293,10 @@ public final class WholeProgramAnalyzer {
 				}
 			}
 
-			ExecutionResult res = methodResults.get(cur);
-			Set<MethodKey> callees = (res == null || res.truncatedByBudget())
-					? syntacticCalls.getOrDefault(cur, Set.of())
-					: res.calledMethods();
+			Set<MethodKey> callees = observedCalls.get(cur);
+			if (callees == null) {
+				callees = syntacticCalls.getOrDefault(cur, Set.of());
+			}
 			for (MethodKey callee : callees) {
 				if (methodMap.containsKey(callee) && !reachableMethods.contains(callee)) {
 					queue.add(callee);
@@ -308,14 +350,22 @@ public final class WholeProgramAnalyzer {
 		);
 	}
 
+	private static void checkCancellation(@Nonnull BooleanSupplier cancelled) {
+		if (cancelled.getAsBoolean()) {
+			throw new CancellationException();
+		}
+	}
+
 	@Nonnull
 	private static Map<FieldKey, Object> computeConstantStaticFields(
 			@Nonnull Collection<ClassNode> programClasses,
 			@Nonnull ColdSpotVm vm,
-			@Nonnull Set<FieldKey> mutatedStaticFields
+			@Nonnull Set<FieldKey> mutatedStaticFields,
+			@Nonnull BooleanSupplier cancelled
 	) {
 		Map<FieldKey, Object> constants = new LinkedHashMap<>();
 		for (ClassNode cn : programClasses) {
+			checkCancellation(cancelled);
 			for (FieldNode fn : cn.fields) {
 				if ((fn.access & Opcodes.ACC_STATIC) != 0 && fn.value != null) {
 					FieldKey key = new FieldKey(cn.name, fn.name, fn.desc);

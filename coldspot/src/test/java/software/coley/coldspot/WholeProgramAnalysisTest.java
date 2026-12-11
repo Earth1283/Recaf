@@ -25,8 +25,11 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WholeProgramAnalysisTest {
 
@@ -141,6 +144,36 @@ class WholeProgramAnalysisTest {
 			}
 			return z + 12;
 		}
+	}
+
+	@Test
+	void summaryPreservesWholeProgramFactsAndSupportsCancellation() throws IOException {
+		MapClassResolver resolver = new MapClassResolver()
+				.addClass(EntryClass.class)
+				.addClass(HelperClass.class)
+				.addClass(ConfigClass.class)
+				.addClass(ConsumerClass.class)
+				.addClass(DeadElimDecryptor.class);
+		List<ClassNode> classes = List.of(EntryClass.class, HelperClass.class, ConfigClass.class, ConsumerClass.class,
+						DeadElimDecryptor.class)
+				.stream().map(type -> resolver.resolve(Type.getInternalName(type))).toList();
+		WholeProgramAnalyzer analyzer = new WholeProgramAnalyzer(resolver, ColdConfig.DEFAULT);
+		WholeProgramResult full = analyzer.analyze(classes);
+		WholeProgramResult summary = analyzer.analyzeSummary(classes, () -> false);
+
+		assertThat(full.methodResults()).isNotEmpty();
+		assertThat(summary.methodResults()).isEmpty();
+		assertThat(summary.specializedArguments()).isEqualTo(full.specializedArguments()).isNotEmpty();
+		assertThat(summary.constantStaticFields()).isEqualTo(full.constantStaticFields()).isNotEmpty();
+		assertThat(summary.reachableMethods()).isEqualTo(full.reachableMethods());
+		assertThat(summary.deadMethods()).isEqualTo(full.deadMethods()).isNotEmpty();
+		assertThat(summary.deadStaticFields()).isEqualTo(full.deadStaticFields());
+		assertThat(summary.truncatedMethods()).isEqualTo(full.truncatedMethods());
+
+		AtomicInteger cancellationChecks = new AtomicInteger();
+		assertThatThrownBy(() -> analyzer.analyzeSummary(classes,
+				() -> cancellationChecks.incrementAndGet() > classes.size()))
+				.isInstanceOf(CancellationException.class);
 	}
 
 	@Test

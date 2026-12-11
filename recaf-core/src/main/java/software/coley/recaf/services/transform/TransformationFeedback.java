@@ -58,6 +58,14 @@ public interface TransformationFeedback {
 	}
 
 	/**
+	 * Called before a transformer runs workspace-wide setup.
+	 *
+	 * @param transformer
+	 * 		Transformer being set up.
+	 */
+	default void onTransformerSetup(@Nonnull JvmClassTransformer transformer) {}
+
+	/**
 	 * Called before a class is transformed.
 	 *
 	 * @param workspace
