@@ -64,7 +64,7 @@ public class TransformTools implements McpToolProvider {
 					"Stack and local dispatcher simplification, try-catch repair, algebraic/opaque folding, dead & empty flow cleanup.",
 					BuiltinTransformationPresets.CONTROL_FLOW_SIMPLIFICATION),
 			new BuiltinPreset("obfuscated-plugin",
-					"Broad cleanup for obfuscated plugins: try-catch repair, algebraic predicates, constant/call inlining, literal string reconstruction, invokedynamic, control flow, dead private decoy removal.",
+					"Broad cleanup for obfuscated plugins: try-catch repair, algebraic predicates, constant/call inlining, literal string and string switch reconstruction, invokedynamic, control flow, dead private decoy removal.",
 					BuiltinTransformationPresets.OBFUSCATED_PLUGIN_CLEANUP),
 			new BuiltinPreset("bitwise",
 					"Folds known integer/long bitwise expressions, rotations, reverses and constant chains.",

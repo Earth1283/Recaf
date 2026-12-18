@@ -205,6 +205,18 @@ public class DispatcherInliningTransformer implements JvmClassTransformer {
 		private DispatchPaths(MethodNode method) {
 			instructions = method.instructions;
 			protectedInstructions = protectedInstructions(method);
+			// javac routes each successful equals test to a second switch on the case index.
+			// Bypassing it makes decompilers emit hash buckets instead of string labels.
+			for (var insn : instructions) {
+				if (!(insn instanceof LookupSwitchInsnNode hash) || !StringSwitchPass.isStringHashSwitch(hash))
+					continue;
+				var index = AsmInsnUtil.getNextFollowGoto(hash.dflt);
+				if (index != null && index.getOpcode() == ILOAD) {
+					var cases = AsmInsnUtil.getNextFollowGoto(index);
+					if (isSwitch(cases))
+						protectedInstructions.set(instructions.indexOf(cases));
+				}
+			}
 		}
 
 		private List<Edge> findEdges() {

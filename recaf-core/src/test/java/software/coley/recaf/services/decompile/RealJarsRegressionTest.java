@@ -224,6 +224,41 @@ class RealJarsRegressionTest extends TestBase {
 	}
 
 	@Test
+	void cleanPreviewShrinksUltraProtectWithoutReplacingTheClass() throws Exception {
+		Path jar = REAL_JARS.resolve("UltraProtect.jar");
+		assumeTrue(Files.isRegularFile(jar), "Missing fixture " + jar);
+		var resource = loadJar(jar, null);
+		Workspace workspace = new BasicWorkspace(resource);
+		try {
+			var input = resource.getJvmClassBundle().get("net/bundle/pantry/qd");
+			assertNotNull(input);
+			byte[] original = input.getBytecode().clone();
+			var result = decompilerManager.decompileSimplified(decompilerManager.getJvmDecompiler(CfrDecompiler.NAME),
+					workspace, input).get(60, TimeUnit.SECONDS);
+			assertEquals(DecompileResult.ResultType.SUCCESS, result.getType());
+			assertTrue(result.getSimplifiedMethodCount() > 100);
+			assertTrue(result.getText().lines().count() < 12000);
+			assertStringSwitches(result, 6, 54);
+			var q0 = resource.getJvmClassBundle().get("net/bundle/pantry/q0");
+			assertStringSwitches(decompilerManager.decompileSimplified(decompilerManager.getJvmDecompiler(CfrDecompiler.NAME),
+					workspace, q0).get(60, TimeUnit.SECONDS), 4, 27);
+			assertSame(input, resource.getJvmClassBundle().get(input.getName()));
+			assertArrayEquals(original, input.getBytecode());
+		} finally {
+			workspace.close();
+		}
+	}
+
+	private static void assertStringSwitches(DecompileResult result, int switches, int cases) {
+		assertEquals(DecompileResult.ResultType.SUCCESS, result.getType());
+		String text = result.getText();
+		assertNotNull(text);
+		assertFalse(text.contains(".hashCode()) {"));
+		assertEquals(switches, text.lines().filter(line -> line.contains("switch (")).count());
+		assertEquals(cases, text.lines().filter(line -> line.stripLeading().startsWith("case \"")).count());
+	}
+
+	@Test
 	void ultraProtectCleanupSimplifiesPredicatesInlinesStringsAndPrunesDecoys() throws Exception {
 		Path jar = REAL_JARS.resolve("UltraProtect.jar");
 		assumeTrue(Files.isRegularFile(jar), "Missing fixture: " + jar);
@@ -295,6 +330,11 @@ class RealJarsRegressionTest extends TestBase {
 			assertEquals(DecompileResult.ResultType.SUCCESS, decompiled.getType());
 			assertNotNull(decompiled.getText());
 			assertFalse(decompiled.getText().contains("z4()"));
+			var cfr = decompilerManager.getJvmDecompiler(CfrDecompiler.NAME);
+			var plainQ0 = decompilerManager.decompile(cfr, workspace, q0After).get(30, TimeUnit.SECONDS);
+			var plainQd = decompilerManager.decompile(cfr, workspace, qdAfter).get(30, TimeUnit.SECONDS);
+			assertStringSwitches(plainQ0, 4, 27);
+			assertStringSwitches(plainQd, 6, 54);
 		} finally {
 			workspace.close();
 		}

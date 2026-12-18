@@ -193,6 +193,9 @@ public class VariableFoldingTransformer implements JvmClassTransformer {
 					if (!(writeInsnY instanceof VarInsnNode vinY && isVarStore(vinY.getOpcode())))
 						continue;
 
+					if (StringSwitchPass.isSelectorCopy(vinY))
+						continue;
+
 					// Check if the prior instruction is the copy source of 'load x'.
 					AbstractInsnNode prevInsn = writeInsnY.getPrevious();
 					if (!(prevInsn instanceof VarInsnNode vinX && isVarLoad(vinX.getOpcode())))

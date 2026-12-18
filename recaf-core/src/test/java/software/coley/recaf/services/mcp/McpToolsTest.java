@@ -101,6 +101,10 @@ class McpToolsTest extends TestBase {
 	@Test
 	void decompilesAndDisassembles() throws Exception {
 		JsonObject source = json(ok("class_decompile", args("name", HELLO)));
+		assertFalse(source.has("simplifiedMethods"));
+		JsonObject clean = json(ok("class_decompile", args("name", HELLO, "clean", true)));
+		assertTrue(clean.get("simplifiedMethods").getAsInt() >= 0);
+		assertTrue(clean.get("text").getAsString().contains("Hello world"));
 		assertTrue(source.get("text").getAsString().contains("Hello world"));
 
 		String whole = json(ok("class_disassemble", args("name", HELLO))).get("text").getAsString();

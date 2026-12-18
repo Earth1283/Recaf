@@ -8,6 +8,7 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodNode;
 import software.coley.coldspot.analysis.ConstantFoldingPass;
 import software.coley.coldspot.analysis.DeadBranchEliminationPass;
+import software.coley.coldspot.analysis.DiscardedExpressionPass;
 import software.coley.coldspot.analysis.StackCleanupPass;
 import software.coley.coldspot.heap.FieldKey;
 import software.coley.coldspot.program.MethodKey;
@@ -151,10 +152,14 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 				if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
 						|| "<clinit>".equals(method.name)
 						|| method.instructions == null
-						|| method.instructions.size() == 0
-						|| method.instructions.size() > MAX_METHOD_INSNS) {
+						|| method.instructions.size() == 0) {
 					continue;
 				}
+
+				if (eliminateDeadBranches)
+					dirty |= DiscardedExpressionPass.remove(method) > 0;
+				if (method.instructions.size() > MAX_METHOD_INSNS)
+					continue;
 
 				ObservedCallArgs specArgs = wp != null
 						? wp.specializedArguments().get(new MethodKey(node.name, method.name, method.desc))
@@ -173,7 +178,11 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 					}
 					boolean roundChanged = false;
 					if (foldCalls) {
-						int folded = foldingPass.fold(node, method, result);
+						int folded = foldingPass.fold(node, method, result, call -> {
+							// Virtual dispatch can select a different implementation from the declared owner.
+							if (call.getOpcode() == Opcodes.INVOKESTATIC)
+								context.recordInlinedMethod(call.owner, call.name, call.desc);
+						});
 						if (folded > 0) {
 							cleanupPass.cleanup(method);
 							dirty = true;

@@ -21,6 +21,7 @@ import software.coley.coldspot.vm.ExecutionResult;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * Rewrites method calls whose return value was proven constant during ColdSpot analysis
@@ -40,6 +41,12 @@ public final class ConstantFoldingPass {
 	 * @return Number of call sites folded.
 	 */
 	public int fold(@Nonnull ClassNode owner, @Nonnull MethodNode method, @Nonnull ExecutionResult result) {
+		return fold(owner, method, result, ignored -> {});
+	}
+
+	/** Reports each replaced call so a later pass can check whether its target is still used. */
+	public int fold(@Nonnull ClassNode owner, @Nonnull MethodNode method, @Nonnull ExecutionResult result,
+	                @Nonnull Consumer<MethodInsnNode> onFold) {
 		if (result.truncatedByBudget()) {
 			return 0;
 		}
@@ -86,6 +93,7 @@ public final class ConstantFoldingPass {
 			}
 			insns.insertBefore(mi, rep.constantInsn);
 			insns.remove(mi);
+			onFold.accept(mi);
 		}
 		return replacements.size();
 	}

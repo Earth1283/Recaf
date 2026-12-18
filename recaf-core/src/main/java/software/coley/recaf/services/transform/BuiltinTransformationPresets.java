@@ -4,6 +4,7 @@ import software.coley.recaf.services.deobfuscation.transform.generic.AlgebraicOp
 import software.coley.recaf.services.deobfuscation.transform.generic.BitwiseFoldingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.CallResultInliningTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.ColdSpotSimplificationTransformer;
+import software.coley.recaf.services.deobfuscation.transform.generic.ControlFlowCleanupTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.DeadPrivateMethodRemovingTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.InvokeDynamicInliningTransformer;
 import software.coley.recaf.services.deobfuscation.transform.generic.DispatcherInliningTransformer;
@@ -65,10 +66,11 @@ public final class BuiltinTransformationPresets {
 	/**
 	 * Broad cleanup preset for obfuscated plugins: repairs obfuscated try-catch blocks, folds algebraic
 	 * predicates and dead constant arithmetic, resolves constant-input helpers and invokedynamic bootstraps,
-	 * reconstructs literal strings, simplifies control flow, and prunes dead private decoy methods.
+	 * reconstructs literal strings and string switches, simplifies control flow, and prunes dead private decoy methods.
 	 */
 	public static final TransformationPreset OBFUSCATED_PLUGIN_CLEANUP = new TransformationPreset(List.of(
 			new TransformationPreset.TransformerPreset(TryCatchRepairTransformer.class.getName(), Map.of()),
+			new TransformationPreset.TransformerPreset(ControlFlowCleanupTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(LiteralStackSimplificationTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(AlgebraicOpaquePredicateTransformer.class.getName(), Map.of()),
 			new TransformationPreset.TransformerPreset(StaticValueCollectionTransformer.class.getName(), Map.of()),

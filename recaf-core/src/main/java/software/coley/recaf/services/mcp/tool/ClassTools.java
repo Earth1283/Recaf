@@ -138,6 +138,7 @@ public class ClassTools implements McpToolProvider {
 				McpAccess.READ,
 				McpToolSchema.create()
 						.requiredString("name", "Class name.")
+						.bool("clean", "Preview simplified branches, readable string switches and reduced arithmetic on a temporary copy. Default false.")
 						.string("decompiler", "Decompiler name. Defaults to the configured one.")
 						.string("resource", "Optional resource label or embedded path.")
 						.string("grep", "Search decompiled lines (case-insensitive substring or 're:<regex>') and return matching hunks with context.")
@@ -554,10 +555,14 @@ public class ClassTools implements McpToolProvider {
 				: decompilerManager.getJvmDecompiler(decompilerName);
 		if (decompiler == null)
 			throw new McpToolException("Unknown decompiler '" + decompilerName + "'. See decompiler_list.");
+		boolean clean = args.bool("clean", false);
+		var pending = clean ? decompilerManager.decompileSimplified(decompiler, workspace, info)
+				: decompilerManager.decompile(decompiler, workspace, info);
 		DecompileResult result;
 		try {
-			result = decompilerManager.decompile(decompiler, workspace, info).get(2, TimeUnit.MINUTES);
+			result = pending.get(2, TimeUnit.MINUTES);
 		} catch (TimeoutException ex) {
+			pending.cancel(true);
 			throw new McpToolException("Decompilation timed out after 2 minutes");
 		} catch (ExecutionException ex) {
 			throw new McpToolException("Decompilation failed: " + ex.getCause());
@@ -579,6 +584,8 @@ public class ClassTools implements McpToolProvider {
 		JsonObject json = args.has("grep")
 				? McpSupport.grepLines(fullText, args, DEFAULT_MAX_CHARS)
 				: McpSupport.boundedLines(fullText, args, DEFAULT_MAX_CHARS);
+		if (clean)
+			json.addProperty("simplifiedMethods", result.getSimplifiedMethodCount());
 		json.addProperty("decompiler", decompiler.getName() + " " + decompiler.getVersion());
 		if (!result.getDiagnostics().isEmpty()) {
 			JsonArray diagnostics = new JsonArray();

@@ -3,6 +3,7 @@ package software.coley.recaf.ui.pane.editing;
 import atlantafx.base.controls.Spacer;
 import atlantafx.base.theme.Styles;
 import jakarta.annotation.Nonnull;
+import javafx.beans.binding.Bindings;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
@@ -13,6 +14,8 @@ import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.MenuButton;
 import javafx.scene.control.MenuItem;
+import javafx.scene.control.ToggleButton;
+import javafx.scene.control.Tooltip;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
@@ -123,6 +126,8 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 	private boolean sourceTemporarilyReadOnly;
 	private CompletableFuture<DecompileResult> pendingDecompile;
 	private long decompileRequest;
+	private boolean cleanPreview;
+	private final Label previewStatus = new Label();
 	private DecompileFailurePane failurePane;
 
 	protected AbstractDecompilePane(@Nonnull DecompilerPaneConfig decompileConfig,
@@ -348,6 +353,25 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 		toolsContainer.add(astTools);
 	}
 
+	protected void installCleanPreview() {
+		var toggle = new ToggleButton();
+		toggle.textProperty().bind(Lang.getBinding("java.clean-preview"));
+		var tip = new Tooltip();
+		tip.textProperty().bind(Lang.getBinding("java.clean-preview.tip"));
+		toggle.setTooltip(tip);
+		toggle.disableProperty().bind(Bindings.not(editor.getCodeArea().getUndoManager().atMarkedPositionProperty()));
+		toggle.setOnAction(event -> {
+			cleanPreview = toggle.isSelected();
+			decompile();
+		});
+		// Keep the switch reachable when a slow decompiler covers the editor with its progress overlay.
+		previewStatus.getStyleClass().add(Styles.TEXT_SUBTLE);
+		HBox bar = new HBox(10, previewStatus, toggle);
+		bar.setAlignment(Pos.CENTER_RIGHT);
+		bar.setPadding(new Insets(4, 8, 4, 8));
+		setBottom(bar);
+	}
+
 	/**
 	 * Attempts to update the {@link #editor}'s text with intent-specific AST operations.
 	 * This includes:
@@ -361,7 +385,7 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 	 * @return {@code true} when we were able to handle it with an AST visitors.
 	 */
 	private boolean handleRemapUpdate(@Nonnull ClassInfo classInfo) {
-		if (decompileInProgress.getValue() || decompileOutputErrored.getValue() || isInspectingBytecode())
+		if (cleanPreview || decompileInProgress.getValue() || decompileOutputErrored.getValue() || isInspectingBytecode())
 			return false;
 
 		// Attempt to handle change with an AST mapping visitor if the change is originating
@@ -455,9 +479,14 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 
 		// Schedule decompilation task, update the editor's text asynchronously on the JavaFX UI thread when complete.
 		clearFailureView();
+		previewStatus.textProperty().unbind();
+		previewStatus.setText("");
+		updateSourceEditability(true);
 		decompileInProgress.setValue(true);
 		editor.setMouseTransparent(true);
-		pendingDecompile = decompilerManager.decompile(selectedDecompiler, workspace, classInfo);
+		pendingDecompile = cleanPreview
+				? decompilerManager.decompileSimplified(selectedDecompiler, workspace, classInfo)
+				: decompilerManager.decompile(selectedDecompiler, workspace, classInfo);
 		pendingDecompile.orTimeout(timeout, TimeUnit.SECONDS)
 				.whenCompleteAsync((result, throwable) -> {
 					if (request != decompileRequest)
@@ -480,7 +509,7 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 					boolean failed = result.getType() == DecompileResult.ResultType.FAILURE;
 					boolean partial = !failed && !result.getDiagnostics().isEmpty();
 					boolean hasIssues = failed || partial;
-					updateSourceEditability(hasIssues);
+					updateSourceEditability(hasIssues || cleanPreview);
 					decompileOutputErrored.setValue(hasIssues);
 
 					String text = result.getText();
@@ -497,7 +526,11 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 					String backendName = result.getDecompilerName();
 					if (hasIssues)
 						showFailureView(classInfo, workspace, selectedDecompiler, result, partial);
-					else if (result.getType() == DecompileResult.ResultType.SUCCESS && backendName != null && !CfrDecompiler.NAME.equals(backendName)) {
+					else if (cleanPreview) {
+						int count = result.getSimplifiedMethodCount();
+						previewStatus.textProperty().bind(count == 0 ? Lang.getBinding("java.clean-preview.unchanged")
+								: Lang.format("java.clean-preview.changed", count));
+					} else if (result.getType() == DecompileResult.ResultType.SUCCESS && backendName != null && !CfrDecompiler.NAME.equals(backendName)) {
 						Label status = new BoundLabel(Lang.format("java.decompile-inspection.recovered", backendName));
 						status.setPadding(new Insets(6, 8, 6, 8));
 						setTop(status);

@@ -70,6 +70,10 @@ only to the local machine; it does not offer remote access.
 
 Class names use internal form (`com/example/Foo`). Results that can be large are paged with `offset` and `limit`.
 
+Pass `"clean": true` to `class_decompile` to use the editor’s [Clean view](minecraft-plugins.md#decompiler-view)
+before grep and pagination. The result includes `simplifiedMethods`, which is zero when standard source is used.
+Omit `clean` to compare with the ordinary decompilation. Both requests leave the workspace unchanged.
+
 | Area       | Tools |
 |------------|-------|
 | Workspace  | `workspace_open` `workspace_add_library` `workspace_info` `workspace_close` `workspace_export` `workspace_readable_copy` |

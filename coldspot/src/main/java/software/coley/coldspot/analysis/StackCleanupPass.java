@@ -28,7 +28,7 @@ public final class StackCleanupPass {
 	 */
 	public int cleanup(@Nonnull MethodNode method) {
 		InsnList insns = method.instructions;
-		int totalRemoved = 0;
+		int totalRemoved = DiscardedExpressionPass.remove(method);
 		boolean changed;
 		do {
 			changed = false;

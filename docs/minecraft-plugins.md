@@ -365,6 +365,28 @@ and runs it to build world packs. Both do what the finding says. Whether that is
 
 ## Decompiler view
 
+Use **Clean view** in the lower-right corner of a JVM editor to read a simplified copy of the current class.
+Save or undo pending edits first. The toggle applies only to this tab. Switch it off to return to the editable
+source. The class in the workspace and the exported JAR stay unchanged.
+
+The preview strips discarded arithmetic, including integer rotations, and removes catches that only rethrow
+the same exception, including through a local identity helper. It then simplifies dispatchers and constant
+branches within a work budget. Calls with unknown effects, integer division and catches that could expose
+a different handler are kept. Large methods can receive only the arithmetic cleanup.
+
+For some string switches, ColdSpot can recover labels that a helper builds from a byte array. Recaf checks
+the decoded text against the corresponding hash key and keeps the original equality tests, including collision
+checks. Folding the case numbers lets CFR show string labels instead of two numeric switches.
+
+To apply the same cleanup across the workspace, choose **Analysis → Deobfuscation → Clean obfuscated plugin** and apply
+the preset. It includes **Clean view control flow** along with broader transformations such as helper
+inlining and unused method removal. Open the resulting classes with **Clean view** off to inspect the
+applied changes. Export to a separate JAR to keep the original file.
+
+The status beside the toggle counts methods changed in the temporary bytecode. A decompiler may already hide some of those
+changes. Recaf can show the standard source when cleanup has no effect or the standard source has fewer
+diagnostics. For encrypted strings, see [Deobfuscated copy](#deobfuscated-copy).
+
 Select **Automatic** in the decompiler selector to try CFR first. When CFR fails or returns partial source, Recaf
 can try Vineflower and then Procyon if Procyon is configured to output Java. Recaf uses the first complete result.
 If no attempt returns complete source, Recaf keeps the first usable partial source and its diagnostics. When a
