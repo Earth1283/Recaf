@@ -3,145 +3,99 @@ package software.coley.coldspot.program;
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import software.coley.coldspot.analysis.ConstantFoldingPass;
-import software.coley.coldspot.analysis.DeadBranchEliminationPass;
+import software.coley.coldspot.analysis.MethodSimplifier;
 import software.coley.coldspot.analysis.StackCleanupPass;
 import software.coley.coldspot.heap.FieldKey;
 import software.coley.coldspot.vm.ClassResolver;
 import software.coley.coldspot.vm.ColdConfig;
-import software.coley.coldspot.vm.ColdSpotVm;
-import software.coley.coldspot.vm.ExecutionResult;
 
 import java.util.Collection;
 import java.util.Set;
+import java.util.function.Consumer;
 
-/**
- * High-level orchestrator that applies whole-program constant squashing,
- * IPCP branch elimination, and optional dead method/field removal.
- */
+/** Analyze the program once, then optimize one method at a time so large execution histories can be released. */
 public final class WholeProgramSimplifier {
 	public static final int DEFAULT_MAX_ITERATIONS = 4;
 
-	public record WholeProgramStats(
-			int staticFieldsFolded,
-			int callsFolded,
-			int branchesAndInsnsPruned,
-			int deadMethodsRemoved,
-			int deadFieldsRemoved
-	) {
+	public record WholeProgramStats(int staticFieldsFolded, int callsFolded, int branchesAndInsnsPruned,
+	                                int deadMethodsRemoved, int deadFieldsRemoved, int computationsFolded,
+	                                int methodsUsingFallback) {
+		public WholeProgramStats(int fields, int calls, int pruned, int methodsRemoved, int fieldsRemoved) {
+			this(fields, calls, pruned, methodsRemoved, fieldsRemoved, 0, 0);
+		}
 	}
 
 	@Nonnull
-	public WholeProgramStats simplify(
-			@Nonnull Collection<ClassNode> programClasses,
-			@Nonnull ClassResolver resolver,
-			@Nonnull ColdConfig config,
-			@Nullable Set<MethodKey> explicitRoots,
-			boolean removeDeadMembers
-	) {
+	public WholeProgramStats simplify(@Nonnull Collection<ClassNode> programClasses, @Nonnull ClassResolver resolver,
+	                                  @Nonnull ColdConfig config, @Nullable Set<MethodKey> explicitRoots, boolean removeDeadMembers) {
 		return simplify(programClasses, resolver, config, explicitRoots, removeDeadMembers, DEFAULT_MAX_ITERATIONS);
 	}
 
 	@Nonnull
-	public WholeProgramStats simplify(
-			@Nonnull Collection<ClassNode> programClasses,
-			@Nonnull ClassResolver resolver,
-			@Nonnull ColdConfig config,
-			@Nullable Set<MethodKey> explicitRoots,
-			boolean removeDeadMembers,
-			int maxIterations
-	) {
-		int iterations = Math.max(1, maxIterations);
-		WholeProgramAnalyzer analyzer = new WholeProgramAnalyzer(resolver, config, Math.max(WholeProgramAnalyzer.DEFAULT_MAX_IPCP_WAVES, iterations * 2));
-		ColdSpotVm vm = new ColdSpotVm(resolver, config);
-		ConstantFoldingPass foldingPass = new ConstantFoldingPass();
-		DeadBranchEliminationPass dcePass = new DeadBranchEliminationPass();
-		StackCleanupPass cleanupPass = new StackCleanupPass();
+	public WholeProgramStats simplify(@Nonnull Collection<ClassNode> programClasses, @Nonnull ClassResolver resolver,
+	                                  @Nonnull ColdConfig config, @Nullable Set<MethodKey> explicitRoots,
+	                                  boolean removeDeadMembers, int maxIterations) {
+		return simplify(programClasses, resolver, config, explicitRoots, removeDeadMembers, maxIterations, ignored -> {});
+	}
 
-		int staticFieldsFolded = 0;
-		int callsFolded = 0;
-		int branchesAndInsnsPruned = 0;
-		WholeProgramResult finalAnalysis = null;
-
-		for (int iter = 0; iter < iterations; iter++) {
-			WholeProgramResult current = analyzer.analyze(programClasses, explicitRoots);
-			int iterChanges = 0;
-			boolean handlersChanged = false;
-
-			for (ClassNode cn : programClasses) {
-				for (MethodNode mn : cn.methods) {
-					if ((mn.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
-							|| "<clinit>".equals(mn.name)
-							|| mn.instructions == null
-							|| mn.instructions.size() == 0) {
-						continue;
-					}
-					MethodKey key = new MethodKey(cn.name, mn.name, mn.desc);
-					ObservedCallArgs specArgs = current.specializedArguments().get(key);
-					int sf = foldingPass.foldStaticFields(cn, mn, current.constantStaticFields());
-					staticFieldsFolded += sf;
-					iterChanges += sf;
-
-					ExecutionResult res = current.methodResults().get(key);
-					if (sf > 0 || res == null) {
-						res = vm.analyzeMethod(cn, mn, specArgs, current.constantStaticFields());
-					}
-					if (res.truncatedByBudget()) {
-						continue;
-					}
-					int cf = foldingPass.fold(cn, mn, res);
-					callsFolded += cf;
-					iterChanges += cf;
-					if (cf > 0) {
-						cleanupPass.cleanup(mn);
-						res = vm.analyzeMethod(cn, mn, specArgs, current.constantStaticFields());
-						if (res.truncatedByBudget()) {
-							continue;
-						}
-					}
-					int handlersBefore = mn.tryCatchBlocks.size();
-					int dce = dcePass.eliminate(cn, mn, res);
-					handlersChanged |= handlersBefore != mn.tryCatchBlocks.size();
-					branchesAndInsnsPruned += dce;
-					iterChanges += dce;
-					if (dce > 0) {
-						cleanupPass.cleanup(mn);
-					}
-				}
+	/** Reports modified classes so an archive writer can preserve all untouched entries byte-for-byte. */
+	@Nonnull
+	public WholeProgramStats simplify(@Nonnull Collection<ClassNode> programClasses, @Nonnull ClassResolver resolver,
+	                                  @Nonnull ColdConfig config, @Nullable Set<MethodKey> explicitRoots,
+	                                  boolean removeDeadMembers, int maxIterations, @Nonnull Consumer<ClassNode> onChange) {
+		WholeProgramAnalyzer analyzer = new WholeProgramAnalyzer(resolver, config);
+		WholeProgramResult program = analyzer.analyzeSummary(programClasses, explicitRoots, () -> false);
+		MethodSimplifier simplifier = new MethodSimplifier(resolver, config, program);
+		int fields = 0, calls = 0, pruned = 0, computations = 0, fallback = 0;
+		for (ClassNode owner : programClasses) {
+			boolean changed = false;
+			for (MethodNode method : owner.methods) {
+				MethodSimplifier.Changes changes = simplifier.simplify(owner, method, true, true, maxIterations, ignored -> {});
+				fields += changes.fields();
+				calls += changes.calls();
+				pruned += changes.pruned();
+				computations += changes.computations();
+				if (changes.usedFallback()) fallback++;
+				changed |= changes.changed();
 			}
-
-			if (iterChanges == 0) {
-				// Exception handler removals are excluded from the instruction change count.
-				if (!handlersChanged) {
-					finalAnalysis = current;
-				}
-				break;
-			}
+			if (changed) onChange.accept(owner);
 		}
 
-		int deadMethodsRemoved = 0;
-		int deadFieldsRemoved = 0;
+		int removedMethods = 0, removedFields = 0;
 		if (removeDeadMembers) {
-			WholeProgramResult post = finalAnalysis == null ? analyzer.analyze(programClasses, explicitRoots) : finalAnalysis;
-			for (ClassNode cn : programClasses) {
-				int beforeMethods = cn.methods.size();
-				cn.methods.removeIf(mn -> post.deadMethods().contains(new MethodKey(cn.name, mn.name, mn.desc)));
-				deadMethodsRemoved += (beforeMethods - cn.methods.size());
-
-				int beforeFields = cn.fields.size();
-				cn.fields.removeIf(fn -> post.deadStaticFields().contains(new FieldKey(cn.name, fn.name, fn.desc)));
-				deadFieldsRemoved += (beforeFields - cn.fields.size());
+			// Rebuild the graph after folding. Never remove a member still referenced by retained bytecode.
+			ProgramIndex index = new ProgramIndex(programClasses, explicitRoots, () -> false);
+			Set<MethodKey> live = index.reachable();
+			Set<FieldKey> dead = index.deadFields(live);
+			for (ClassNode owner : programClasses) {
+				int methodsBefore = owner.methods.size();
+				owner.methods.removeIf(m -> !live.contains(new MethodKey(owner.name, m.name, m.desc)));
+				int fieldsBefore = owner.fields.size();
+				owner.fields.removeIf(f -> dead.contains(new FieldKey(owner.name, f.name, f.desc)));
+				if (owner.fields.size() != fieldsBefore) removeInitializerWrites(owner, dead);
+				if (methodsBefore != owner.methods.size() || fieldsBefore != owner.fields.size()) onChange.accept(owner);
+				removedMethods += methodsBefore - owner.methods.size();
+				removedFields += fieldsBefore - owner.fields.size();
 			}
 		}
+		return new WholeProgramStats(fields, calls, pruned, removedMethods, removedFields, computations, fallback);
+	}
 
-		return new WholeProgramStats(
-				staticFieldsFolded,
-				callsFolded,
-				branchesAndInsnsPruned,
-				deadMethodsRemoved,
-				deadFieldsRemoved
-		);
+	private static void removeInitializerWrites(ClassNode owner, Set<FieldKey> dead) {
+		for (MethodNode method : owner.methods) {
+			if (!method.name.equals("<clinit>")) continue;
+			for (AbstractInsnNode node : method.instructions.toArray()) {
+				if (node instanceof FieldInsnNode field && node.getOpcode() == Opcodes.PUTSTATIC &&
+						dead.contains(new FieldKey(field.owner, field.name, field.desc)))
+					method.instructions.set(node, new InsnNode(Type.getType(field.desc).getSize() == 2 ? Opcodes.POP2 : Opcodes.POP));
+			}
+			new StackCleanupPass().cleanup(method);
+		}
 	}
 }

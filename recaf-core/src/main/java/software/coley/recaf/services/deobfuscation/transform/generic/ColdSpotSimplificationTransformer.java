@@ -6,19 +6,13 @@ import jakarta.enterprise.context.Dependent;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodNode;
-import software.coley.coldspot.analysis.ConstantFoldingPass;
-import software.coley.coldspot.analysis.DeadBranchEliminationPass;
-import software.coley.coldspot.analysis.DiscardedExpressionPass;
-import software.coley.coldspot.analysis.StackCleanupPass;
-import software.coley.coldspot.heap.FieldKey;
+import software.coley.coldspot.analysis.MethodSimplifier;
+import software.coley.coldspot.heap.ColdHeap;
 import software.coley.coldspot.program.MethodKey;
-import software.coley.coldspot.program.ObservedCallArgs;
 import software.coley.coldspot.program.WholeProgramAnalyzer;
 import software.coley.coldspot.program.WholeProgramResult;
 import software.coley.coldspot.vm.ClassResolver;
 import software.coley.coldspot.vm.ColdConfig;
-import software.coley.coldspot.vm.ColdSpotVm;
-import software.coley.coldspot.vm.ExecutionResult;
 import software.coley.recaf.info.JvmClassInfo;
 import software.coley.recaf.services.transform.ClassTransformer;
 import software.coley.recaf.services.transform.JvmClassTransformer;
@@ -29,8 +23,6 @@ import software.coley.recaf.workspace.model.Workspace;
 import software.coley.recaf.workspace.model.bundle.JvmClassBundle;
 import software.coley.recaf.workspace.model.resource.WorkspaceResource;
 
-import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,7 +51,7 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 	public static final String KEY_MAX_ITERATIONS = IDENTIFIER + ".max-iterations";
 
 	private static final int DEFAULT_MAX_STEPS = 20_000;
-	private static final int DEFAULT_MAX_CALL_DEPTH = 16;
+	private static final int DEFAULT_MAX_CALL_DEPTH = ColdConfig.DEFAULT.maxCallDepth();
 	private static final int DEFAULT_MAX_BRANCH_VISITS = 64;
 	private static final boolean DEFAULT_AUTO_RUN_CLINIT = true;
 	private static final boolean DEFAULT_FOLD_CALLS = true;
@@ -67,8 +59,6 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 	private static final boolean DEFAULT_WHOLE_PROGRAM = true;
 	private static final boolean DEFAULT_REMOVE_DEAD_METHODS = false;
 	private static final int DEFAULT_MAX_ITERATIONS = 4;
-	private static final int MAX_WHOLE_PROGRAM_CLASSES = 2_000;
-	private static final int MAX_METHOD_INSNS = 4_000;
 
 	private static final TransformationParameter<Integer> MAX_STEPS_PARAMETER =
 			new TransformationParameter<>(KEY_MAX_STEPS, int.class, DEFAULT_MAX_STEPS);
@@ -91,10 +81,12 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 
 	@Nullable
 	private volatile WholeProgramResult wholeProgramResult;
+	private ColdHeap seed = new ColdHeap();
 
 	@Override
 	public void setup(@Nonnull JvmTransformerContext context, @Nonnull Workspace workspace) throws TransformationException {
 		wholeProgramResult = null;
+		seed = new ColdHeap();
 		if (!context.getParameters().getBoolean(KEY_WHOLE_PROGRAM, DEFAULT_WHOLE_PROGRAM)) {
 			return;
 		}
@@ -104,7 +96,7 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 			return;
 		}
 		JvmClassBundle primaryBundle = workspace.getPrimaryResource().getJvmClassBundle();
-		if (primaryBundle.size() == 0 || primaryBundle.size() > MAX_WHOLE_PROGRAM_CLASSES) {
+		if (primaryBundle.isEmpty() || !workspace.getPrimaryResource().getVersionedJvmClassBundles().isEmpty()) {
 			return;
 		}
 		Map<String, ClassNode> programNodes = new HashMap<>(primaryBundle.size() * 2);
@@ -120,7 +112,9 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 		ClassResolver resolver = new WholeProgramClassResolver(context, programNodes);
 		WholeProgramAnalyzer analyzer = new WholeProgramAnalyzer(
 				resolver, config, Math.max(WholeProgramAnalyzer.DEFAULT_MAX_IPCP_WAVES, maxIterations * 2));
-		wholeProgramResult = analyzer.analyzeSummary(programNodes.values(), context::isCancellationRequested);
+		WholeProgramResult result = analyzer.analyzeSummary(programNodes.values(), context::isCancellationRequested);
+		seed = ColdHeap.withStaticConstants(result.constantStaticFields());
+		wholeProgramResult = result;
 	}
 
 	@Override
@@ -137,76 +131,23 @@ public class ColdSpotSimplificationTransformer implements JvmClassTransformer {
 			return;
 		}
 
-		WholeProgramResult wp = wholeProgramResult;
-		Map<FieldKey, Object> constantStaticFields = wp != null ? wp.constantStaticFields() : Collections.emptyMap();
-
-		ClassResolver resolver = new ContextClassResolver(context, node);
-		ColdSpotVm vm = new ColdSpotVm(resolver, config);
-		ConstantFoldingPass foldingPass = new ConstantFoldingPass();
-		DeadBranchEliminationPass dcePass = new DeadBranchEliminationPass();
-		StackCleanupPass cleanupPass = new StackCleanupPass();
-
+		// A versioned class or a nested bundle can shadow a name in the primary program.
+		boolean primary = bundle == workspace.getPrimaryResource().getJvmClassBundle();
+		WholeProgramResult wp = primary ? wholeProgramResult : null;
+		ClassResolver resolver = primary && resource.getVersionedJvmClassBundles().isEmpty()
+				? new ContextClassResolver(context, node) : ignored -> null;
+		MethodSimplifier simplifier = new MethodSimplifier(resolver, config, wp,
+				wp == null ? new ColdHeap() : seed);
 		boolean dirty = false;
 		if (foldCalls || eliminateDeadBranches) {
 			for (MethodNode method : node.methods) {
-				if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
-						|| "<clinit>".equals(method.name)
-						|| method.instructions == null
-						|| method.instructions.size() == 0) {
-					continue;
-				}
-
-				if (eliminateDeadBranches)
-					dirty |= DiscardedExpressionPass.remove(method) > 0;
-				if (method.instructions.size() > MAX_METHOD_INSNS)
-					continue;
-
-				ObservedCallArgs specArgs = wp != null
-						? wp.specializedArguments().get(new MethodKey(node.name, method.name, method.desc))
-						: null;
-
-				for (int round = 0; round < maxIterations; round++) {
-					if (round == 0 && foldCalls && !constantStaticFields.isEmpty()) {
-						int staticFolded = foldingPass.foldStaticFields(node, method, constantStaticFields);
-						if (staticFolded > 0) {
-							dirty = true;
-						}
-					}
-					ExecutionResult result = vm.analyzeMethod(node, method, specArgs, constantStaticFields);
-					if (result.truncatedByBudget()) {
-						break;
-					}
-					boolean roundChanged = false;
-					if (foldCalls) {
-						int folded = foldingPass.fold(node, method, result, call -> {
-							// Virtual dispatch can select a different implementation from the declared owner.
+				if (context.isCancellationRequested()) return;
+				MethodSimplifier.Changes changes = simplifier.simplify(node, method, foldCalls, eliminateDeadBranches,
+						maxIterations, call -> {
 							if (call.getOpcode() == Opcodes.INVOKESTATIC)
 								context.recordInlinedMethod(call.owner, call.name, call.desc);
 						});
-						if (folded > 0) {
-							cleanupPass.cleanup(method);
-							dirty = true;
-							roundChanged = true;
-							if (eliminateDeadBranches) {
-								result = vm.analyzeMethod(node, method, specArgs, constantStaticFields);
-								if (result.truncatedByBudget()) {
-									break;
-								}
-							}
-						}
-					}
-					if (eliminateDeadBranches) {
-						int pruned = dcePass.eliminate(node, method, result);
-						if (pruned > 0) {
-							cleanupPass.cleanup(method);
-							dirty = true;
-							roundChanged = true;
-						}
-					}
-					if (!roundChanged) {
-						break;
-					}
-				}
+				dirty |= changes.changed();
 			}
 		}
 

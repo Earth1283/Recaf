@@ -56,7 +56,7 @@ final class ColdSpotStringResolver {
 				return Optional.empty();
 			}).orElse(null);
 		};
-		this.vm = new ColdSpotVm(resolver, CONFIG);
+		this.vm = ColdSpotVm.forOptimization(resolver, CONFIG);
 	}
 
 	@Nullable
@@ -100,6 +100,10 @@ final class ColdSpotStringResolver {
 		}
 		try {
 			ExecutionResult result = vm.analyzeMethod(owner, method);
+			if (result.truncatedByBudget()) {
+				cache.put(method, Optional.empty());
+				return null;
+			}
 			cache.put(method, Optional.of(result));
 			return result;
 		} catch (Throwable ignored) {

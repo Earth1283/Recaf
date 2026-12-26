@@ -1,70 +1,39 @@
 # ColdSpot
 
-> **The JVM That Refuses To Warm Up.**
->
-> *"HotSpot compiles your hot loops into native machine code. ColdSpot stares directly at your obfuscated bytecode, whispers 'no,' and runs it in an ice-cold abstract sandbox until your string decryptor confesses."*
+ColdSpot interprets JVM bytecode using ASM and a bounded virtual heap. Input classes and their bootstrap methods are never loaded into the host JVM.
 
----
+## Recaf
 
-## What Is This?
+Open a JAR, then choose **Analysis → Deobfuscation → Simplify JAR with ColdSpot**. The preset runs whole-program analysis on the primary class bundle and iterates each method up to four times. It keeps member declarations by default. The MCP preset is named `coldspot`. The existing obfuscated plugin cleanup and plugin analysis view also use this transformer.
 
-**ColdSpot** is a sandboxed, partial-evaluating / abstract JVM bytecode interpreter written in Java 22 on top of ASM — which means we are literally running a fake JVM inside HotSpot so HotSpot can JIT-compile ColdSpot while ColdSpot refuses to JIT-compile anything.
+## Standalone
 
-Why? Because obfuscators love:
-- Multi-method XOR / char-array string decryptors
-- `<clinit>` lookup-table rituals
-- Opaque predicates that pretend `((x * 2) & 1) == 1` might someday be true
-- Spawning 47 helper methods to compute `"hello"`
+Run from the repository root with the project JDK. The input can be one JAR or a directory. Use a separate output path outside the input tree.
 
-Normal intraprocedural dataflow gives up at the first `INVOKESTATIC`. Loading untrusted classes into your real JVM is a great way to get your SSH keys exfiltrated. ColdSpot sits in the middle: it steps *into* helper methods inside a sealed, budgeted virtual heap, tracks a **value lattice + provenance DAG**, and hands you back receipts.
-
----
-
-## Features
-
-1. **Value Lattice (`ColdValue`)**
-   - Concrete primitives (`ConcreteInt`, `ConcreteLong`, `ConcreteFloat`, `ConcreteDouble`), `NullRef`, `ObjectRef`, and `UnknownValue`.
-   - Sound lattice `join`: identical concrete values stay concrete; diverging paths widen to `UnknownValue` with merged provenance.
-2. **Provenance Tracking & Interprocedural Slicing (`InterproceduralSlicer`)**
-   - Every stack slot, local variable, array element, and field carries an immutable `Provenance` DAG of `InstructionSite`s.
-   - Ask `InterproceduralSlicer.sliceReturnValue(result)` or `sliceAt(result, site)` and get the exact cross-method backward slice that produced a value, leaving unrelated dead/decoy methods out of the slice.
-3. **Interprocedural Constant Folding (`ConstantFoldingPass`)**
-   - When a method call (`INVOKESTATIC` / `INVOKEVIRTUAL`) provably evaluates to a constant primitive or `String`, ColdSpot pops the arguments and replaces the call with `ICONST`/`BIPUSH`/`SIPUSH`/`LDC`.
-4. **Sound Dead-Branch Elimination (`DeadBranchEliminationPass`)**
-   - Tracks `BranchOutcome` (`ALWAYS_TAKEN`, `ALWAYS_FALLTHROUGH`, `BOTH`) across abstract/concrete paths.
-   - Rewrites proven-constant conditional jumps into `GOTO` or removes them, then prunes unreachable instructions and dead `TryCatchBlockNode`s.
-5. **Sandboxed Heap + `<clinit>` + Pure JDK Shims**
-   - Virtualized `ColdHeap` (instances, arrays, strings, `StringBuilder`s, static fields) with copy-on-fork for unknown branches.
-   - Automatic, cycle-guarded `<clinit>` execution on first class touch.
-   - Whitelisted pure JDK shims (`Object.<init>`, `String`, `StringBuilder`, `Math`, `Integer`, `Long`, `Character`, `System.arraycopy`) — no network, no filesystem, no `Runtime.exec()`.
-6. **Termination Budgets (`ColdConfig`)**
-   - Hard caps on total steps (`maxSteps`), call depth (`maxCallDepth`), and per-branch visits (`maxBranchVisits`). Infinite loops hit the wall and mark `truncatedByBudget = true`, so unsound optimizations are refused.
-
----
-
-## Quick Usage
-
-```java
-MapClassResolver resolver = new MapClassResolver();
-resolver.addClass(MyObfuscatedClass.class);
-
-ColdSpotVm vm = new ColdSpotVm(resolver, ColdConfig.DEFAULT);
-ExecutionResult result = vm.analyzeMethod(classNode, methodNode);
-
-// 1. Interprocedural backward slice of the return value
-Set<InstructionSite> slice = InterproceduralSlicer.sliceReturnValue(result);
-
-// 2. Fold proven-constant method calls (e.g. string decryptors)
-int folded = new ConstantFoldingPass().fold(classNode, methodNode, result);
-
-// 3. Eliminate proven-dead branches & unreachable bytecode
-int pruned = new DeadBranchEliminationPass().eliminate(classNode, methodNode, result);
+```sh
+TARGET_VERSION=25 ./gradlew :coldspot:simplifyJar -Pinput=real-jars -Poutput=coldspot/build/simplified
+TARGET_VERSION=25 ./gradlew :coldspot:test :coldspot:realJars
 ```
 
----
+The optional `-PremoveDeadMembers=true` rebuilds the call graph after folding to remove orphaned internal methods and private static fields. Use it only for a complete program. Package-private static helpers are assumed internal. External plugins, reflection and native code can introduce entry points that static analysis cannot see.
 
-## Non-Goals (For Now)
+```java
+ColdSpotJar jar = ColdSpotJar.read(input);
+Collection<ClassNode> classes = jar.classes();
+ColdSpotVm vm = new ColdSpotVm(jar, ColdConfig.DEFAULT);
+ExecutionResult result = vm.analyzeMethod(owner, method);
+if (!result.truncatedByBudget()) {
+    var slice = InterproceduralSlicer.sliceReturnValue(result);
+}
+var report = ColdSpotJar.simplify(input, output, ColdConfig.DEFAULT, false);
+```
 
-- Running Minecraft at 60 FPS inside ColdSpot.
-- Implementing all of `java.desktop`, `sun.misc.Unsafe`, or `invokedynamic` lambda metafactories on day one.
-- Replacing HotSpot. Please do not deploy ColdSpot in production as your application runtime unless you enjoy suffering.
+`classEntries()` includes versioned alternatives by path. Embedded JARs have independent resolvers in `nestedJars()`. Multi-release or incomplete archives use local analysis. Unreadable classes are preserved with diagnostics. The writer checks edited classes with ASM, keeps resources and stored dependencies, and refuses signed archives. Default read limits are 64 MiB per entry, 256 MiB expanded per tree, 100,000 entries and eight levels of nesting.
+
+## Execution and optimization
+
+- ColdSpot handles ASM-normalized JVM instructions including category-two stack forms, legacy JSR/RET, multidimensional arrays, switches, monitors and typed exception unwinding. ASM normalizes compact, wide and wide-branch encodings.
+- Concrete execution models class initialization. Method analysis starts with unknown arguments and mutable statics, using whole-program constants where available. It tracks integer ranges, known bits, non-nullness, call effects and optional provenance.
+- Standard models cover selected JDK operations, string concatenation, direct lambda and method handle calls, and selected dynamic constants. Arbitrary bootstrap code, native methods, linkage failures and concurrent scheduling are outside the model. String folding is content-based and can affect identity observed outside the analyzed method.
+- The optimizer folds constants, removes impossible branches and switch arms, bypasses jump chains, and uses backward liveness to remove dead stores while preserving effects and possible exceptions. On execution limits it discards partial proofs and runs independent fixed-point analysis.
+- The opt-in corpus test checks class headers, entry order, resource contents and net instruction reduction across local JARs without executing plugins. JVM comparison tests use generated bytecode and trusted test fixtures.

@@ -2,6 +2,7 @@ package software.coley.recaf.services.deobfuscation;
 
 import org.junit.jupiter.api.Test;
 import software.coley.recaf.services.deobfuscation.transform.generic.ColdSpotSimplificationTransformer;
+import software.coley.recaf.services.transform.BuiltinTransformationPresets;
 import software.coley.recaf.services.transform.JvmClassTransformer;
 
 import java.util.List;
@@ -11,6 +12,34 @@ import static org.objectweb.asm.Opcodes.*;
 
 class ColdSpotSimplificationTransformerTest extends TransformerTestBase {
 	private static final List<Class<? extends JvmClassTransformer>> PLAN = List.of(ColdSpotSimplificationTransformer.class);
+
+	@Test
+	void coldSpotPresetRemovesDeadStoresButPreservesThrowingExpressions() {
+		var preset = BuiltinTransformationPresets.COLDSPOT;
+		assertEquals(1, preset.maxPasses());
+		assertEquals(1, preset.transformers().size());
+		assertEquals(ColdSpotSimplificationTransformer.class.getName(), preset.transformers().getFirst().transformerClassName());
+		validateAfterAssembly("""
+				.method public static example (I)I {
+				    parameters: { x },
+				    code: {
+				        sipush 1234
+				        istore unused
+				        bipush 42
+				        iload x
+				        idiv
+				        istore ignored
+				        iconst_1
+				        ireturn
+				    }
+				}
+				""", PLAN, asm -> {
+			assertFalse(asm.contains("1234"));
+			assertFalse(asm.contains("istore"));
+			assertTrue(asm.contains("idiv"));
+			assertTrue(asm.contains("pop"));
+		});
+	}
 
 	@Test
 	void eliminatesInterproceduralOpaquePredicate() {

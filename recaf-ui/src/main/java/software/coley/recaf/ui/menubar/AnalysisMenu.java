@@ -108,6 +108,8 @@ public class AnalysisMenu extends WorkspaceAwareMenu {
 		deobfuscation.getItems().addAll(
 				action("menu.analysis.deobfuscation.open", CarbonIcons.DEVELOPMENT, this::openDeobfuscation),
 				separator(),
+				action("menu.analysis.simplify-coldspot", CarbonIcons.DEVELOPMENT,
+						() -> openPreset(BuiltinTransformationPresets.COLDSPOT)),
 				action("menu.analysis.simplify-bitwise", CarbonIcons.DEVELOPMENT,
 						() -> openPreset(BuiltinTransformationPresets.BITWISE_SIMPLIFICATION)),
 				action("menu.analysis.simplify-skid", CarbonIcons.DEVELOPMENT,

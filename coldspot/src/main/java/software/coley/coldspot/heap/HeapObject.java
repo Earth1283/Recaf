@@ -1,10 +1,14 @@
 package software.coley.coldspot.heap;
 
 import jakarta.annotation.Nonnull;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.Type;
 import software.coley.coldspot.value.ColdValue;
+import software.coley.coldspot.value.Provenance;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -14,6 +18,10 @@ public sealed interface HeapObject permits
 		HeapObject.HeapInstance,
 		HeapObject.HeapArray,
 		HeapObject.HeapString,
+		HeapObject.HeapClass,
+		HeapObject.HeapHandle,
+		HeapObject.HeapMethodType,
+		HeapObject.HeapLambda,
 		HeapObject.HeapStringBuilder {
 
 	/**
@@ -28,18 +36,19 @@ public sealed interface HeapObject permits
 	HeapObject copy();
 
 	/**
-	 * Mutable class instance with field storage keyed by {@code name + ":" + desc}.
+	 * Mutable class instance. The declaring class distinguishes shadowed fields.
 	 */
 	final class HeapInstance implements HeapObject {
 		private final int id;
 		private final String internalType;
-		private final Map<String, ColdValue> fields;
+		private final Map<FieldKey, ColdValue> fields;
+		private boolean escaped;
 
 		public HeapInstance(int id, @Nonnull String internalType) {
 			this(id, internalType, new HashMap<>());
 		}
 
-		private HeapInstance(int id, @Nonnull String internalType, @Nonnull Map<String, ColdValue> fields) {
+		private HeapInstance(int id, @Nonnull String internalType, @Nonnull Map<FieldKey, ColdValue> fields) {
 			this.id = id;
 			this.internalType = internalType;
 			this.fields = fields;
@@ -57,17 +66,36 @@ public sealed interface HeapObject permits
 
 		@Nonnull
 		public ColdValue getField(@Nonnull String name, @Nonnull String desc) {
-			return fields.getOrDefault(name + ":" + desc, ColdHeap.defaultValueForDesc(desc));
+			return getField(internalType, name, desc);
+		}
+
+		@Nonnull
+		public ColdValue getField(@Nonnull String owner, @Nonnull String name, @Nonnull String desc) {
+			ColdValue value = fields.get(new FieldKey(owner, name, desc));
+			if (value != null) return value;
+			return escaped ? ColdValue.unknown(Type.getType(desc), Provenance.EMPTY)
+					: ColdHeap.defaultValueForDesc(desc);
 		}
 
 		public void putField(@Nonnull String name, @Nonnull String desc, @Nonnull ColdValue value) {
-			fields.put(name + ":" + desc, value);
+			putField(internalType, name, desc, value);
+		}
+
+		public void putField(@Nonnull String owner, @Nonnull String name, @Nonnull String desc, @Nonnull ColdValue value) {
+			fields.put(new FieldKey(owner, name, desc), ColdValue.narrow(value, desc));
+		}
+
+		void invalidate() {
+			escaped = true;
+			fields.clear();
 		}
 
 		@Nonnull
 		@Override
 		public HeapObject copy() {
-			return new HeapInstance(id, internalType, new HashMap<>(fields));
+			HeapInstance copy = new HeapInstance(id, internalType, new HashMap<>(fields));
+			copy.escaped = escaped;
+			return copy;
 		}
 	}
 
@@ -116,6 +144,42 @@ public sealed interface HeapObject permits
 		@Override
 		public HeapObject copy() {
 			return new HeapArray(id, elementType, Arrays.copyOf(elements, elements.length));
+		}
+	}
+
+	/** Class literal, including arrays and primitive class tokens. */
+	record HeapClass(int id, @Nonnull Type type) implements HeapObject {
+		@Override
+		public @Nonnull HeapObject copy() {
+			return this;
+		}
+	}
+
+	/** Symbolic ldc method handles and types. These do not contain host JVM capabilities. */
+	record HeapHandle(int id, @Nonnull Handle target) implements HeapObject {
+		@Override
+		public @Nonnull HeapObject copy() {
+			return this;
+		}
+	}
+
+	record HeapMethodType(int id, @Nonnull Type type) implements HeapObject {
+		@Override
+		public @Nonnull HeapObject copy() {
+			return this;
+		}
+	}
+
+	/** A LambdaMetafactory call site bound to the values captured at creation. */
+	record HeapLambda(int id, @Nonnull String name, @Nonnull String descriptor, @Nonnull Handle implementation,
+	                  @Nonnull List<ColdValue> captures) implements HeapObject {
+		public HeapLambda {
+			captures = List.copyOf(captures);
+		}
+
+		@Override
+		public @Nonnull HeapObject copy() {
+			return this;
 		}
 	}
 

@@ -1,20 +1,17 @@
 package software.coley.coldspot.vm;
 
 import jakarta.annotation.Nonnull;
-import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.MethodNode;
 import software.coley.coldspot.value.ColdValue;
 import software.coley.coldspot.value.InstructionSite;
-import software.coley.coldspot.value.Provenance;
-import software.coley.coldspot.value.ValueKind;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Single method activation frame on the ColdSpot call stack.
@@ -25,7 +22,6 @@ final class Frame {
 	final ColdValue[] locals;
 	final List<ColdValue> stack;
 	final List<Integer> stackLocalOrigins;
-	final Map<LabelNode, Integer> labelIndices;
 	final int heapWaterMark;
 	boolean hasSideEffects;
 	int pc;
@@ -34,11 +30,10 @@ final class Frame {
 		this.owner = owner;
 		this.method = method;
 		this.locals = locals;
-		this.stack = new ArrayList<>(Math.max(4, method.maxStack));
-		this.stackLocalOrigins = new ArrayList<>(Math.max(4, method.maxStack));
-		this.labelIndices = buildLabelIndex(method);
+		this.stack = new ArrayList<>(Math.clamp(method.maxStack, 4, 128));
+		this.stackLocalOrigins = new ArrayList<>(Math.clamp(method.maxStack, 4, 128));
 		this.heapWaterMark = heapWaterMark;
-		this.hasSideEffects = false;
+		this.hasSideEffects = (method.access & Opcodes.ACC_SYNCHRONIZED) != 0;
 		this.pc = 0;
 	}
 
@@ -48,7 +43,6 @@ final class Frame {
 			@Nonnull ColdValue[] locals,
 			@Nonnull List<ColdValue> stack,
 			@Nonnull List<Integer> stackLocalOrigins,
-			@Nonnull Map<LabelNode, Integer> labelIndices,
 			int heapWaterMark,
 			boolean hasSideEffects,
 			int pc
@@ -58,7 +52,6 @@ final class Frame {
 		this.locals = locals;
 		this.stack = stack;
 		this.stackLocalOrigins = stackLocalOrigins;
-		this.labelIndices = labelIndices;
 		this.heapWaterMark = heapWaterMark;
 		this.hasSideEffects = hasSideEffects;
 		this.pc = pc;
@@ -72,7 +65,6 @@ final class Frame {
 				Arrays.copyOf(locals, locals.length),
 				new ArrayList<>(stack),
 				new ArrayList<>(stackLocalOrigins),
-				labelIndices,
 				heapWaterMark,
 				hasSideEffects,
 				pc
@@ -83,6 +75,11 @@ final class Frame {
 		push(value, -1);
 	}
 
+	void clearStack() {
+		stack.clear();
+		stackLocalOrigins.clear();
+	}
+
 	void push(@Nonnull ColdValue value, int localOrigin) {
 		stack.add(value);
 		stackLocalOrigins.add(localOrigin);
@@ -91,7 +88,7 @@ final class Frame {
 	@Nonnull
 	ColdValue pop() {
 		if (stack.isEmpty()) {
-			return new ColdValue.UnknownValue(ValueKind.INT, null, Provenance.EMPTY);
+			throw ExecutionLimit.INSTANCE;
 		}
 		int last = stack.size() - 1;
 		stackLocalOrigins.remove(last);
@@ -121,9 +118,37 @@ final class Frame {
 		}
 	}
 
-	@Nonnull
-	ColdValue peek() {
-		return stack.get(stack.size() - 1);
+	/** Locate a whole group of values by JVM slots. A category-two value cannot be split. */
+	private int startOf(int end, int slots) {
+		while (slots > 0) {
+			if (end == 0) throw ExecutionLimit.INSTANCE;
+			slots -= stack.get(--end).getSize();
+		}
+		if (slots != 0) throw ExecutionLimit.INSTANCE;
+		return end;
+	}
+
+	void discard(int slots) {
+		int start = startOf(stack.size(), slots);
+		while (stack.size() > start) pop();
+	}
+
+	void duplicate(int width, int below) {
+		int end = stack.size();
+		int from = startOf(end, width);
+		int to = startOf(from, below);
+		// The original values move up by one position after each insertion before the group.
+		for (int i = 0; i < end - from; i++) {
+			stack.add(to + i, stack.get(from + 2 * i));
+			stackLocalOrigins.add(to + i, stackLocalOrigins.get(from + 2 * i));
+		}
+	}
+
+	void swap() {
+		int top = startOf(stack.size(), 1);
+		int below = startOf(top, 1);
+		Collections.swap(stack, top, below);
+		Collections.swap(stackLocalOrigins, top, below);
 	}
 
 	@Nonnull
@@ -132,23 +157,10 @@ final class Frame {
 	}
 
 	int indexOf(@Nonnull LabelNode label) {
-		Integer idx = labelIndices.get(label);
-		if (idx == null) {
-			throw new IllegalStateException("Label not found in " + owner.name + "." + method.name + method.desc);
-		}
-		return idx;
-	}
-
-	@Nonnull
-	private static Map<LabelNode, Integer> buildLabelIndex(@Nonnull MethodNode method) {
-		int size = method.instructions.size();
-		Map<LabelNode, Integer> map = new HashMap<>();
-		for (int i = 0; i < size; i++) {
-			AbstractInsnNode insn = method.instructions.get(i);
-			if (insn instanceof LabelNode label) {
-				map.put(label, i);
-			}
-		}
-		return map;
+		// InsnList caches indices until the next edit. Executions never mutate the instruction list.
+		int index = method.instructions.indexOf(label);
+		if (index < 0 || index >= method.instructions.size() || method.instructions.get(index) != label)
+			throw ExecutionLimit.INSTANCE;
+		return index;
 	}
 }

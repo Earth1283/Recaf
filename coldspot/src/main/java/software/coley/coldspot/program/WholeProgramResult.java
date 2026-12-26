@@ -18,8 +18,16 @@ public record WholeProgramResult(
 		@Nonnull Set<MethodKey> reachableMethods,
 		@Nonnull Set<MethodKey> deadMethods,
 		@Nonnull Set<FieldKey> deadStaticFields,
-		@Nonnull Set<MethodKey> truncatedMethods
+		@Nonnull Set<MethodKey> truncatedMethods,
+		@Nonnull Set<MethodKey> initializationMethods
 ) {
+	public WholeProgramResult(Map<MethodKey, ExecutionResult> methodResults, Map<MethodKey, ObservedCallArgs> specializedArguments,
+	                          Map<FieldKey, Object> constantStaticFields, Set<MethodKey> reachableMethods,
+	                          Set<MethodKey> deadMethods, Set<FieldKey> deadStaticFields, Set<MethodKey> truncatedMethods) {
+		this(methodResults, specializedArguments, constantStaticFields, reachableMethods, deadMethods, deadStaticFields,
+				truncatedMethods, Set.of());
+	}
+
 	public WholeProgramResult {
 		methodResults = Collections.unmodifiableMap(methodResults);
 		specializedArguments = Collections.unmodifiableMap(specializedArguments);
@@ -28,5 +36,6 @@ public record WholeProgramResult(
 		deadMethods = Collections.unmodifiableSet(deadMethods);
 		deadStaticFields = Collections.unmodifiableSet(deadStaticFields);
 		truncatedMethods = Collections.unmodifiableSet(truncatedMethods);
+		initializationMethods = Collections.unmodifiableSet(initializationMethods);
 	}
 }

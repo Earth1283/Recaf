@@ -1,226 +1,137 @@
 package software.coley.coldspot.analysis;
 
 import jakarta.annotation.Nonnull;
-import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
-import java.util.ArrayList;
-import java.util.List;
+import static org.objectweb.asm.Opcodes.*;
 
-/**
- * Sound intra-basic-block peephole cleanup pass that eliminates dead argument pushes,
- * redundant {@code POP}s, dead fresh array initializers, and fallthrough {@code GOTO}s
- * left behind by {@link ConstantFoldingPass} and {@link DeadBranchEliminationPass}.
- */
+/** Intra-block cleanup of discarded expressions and redundant stack traffic. */
 public final class StackCleanupPass {
-	/**
-	 * Iteratively simplifies dead stack operations in {@code method} until a fixed point.
-	 *
-	 * @param method
-	 * 		Target method to clean up in place.
-	 *
-	 * @return Total number of instructions removed.
-	 */
+	/** @return Net number of removed instructions, preserving nonempty ranges between adjacent labels. */
 	public int cleanup(@Nonnull MethodNode method) {
-		InsnList insns = method.instructions;
-		int totalRemoved = DiscardedExpressionPass.remove(method);
-		boolean changed;
-		do {
-			changed = false;
-			for (int i = 0; i < insns.size(); i++) {
-				AbstractInsnNode insn = insns.get(i);
-				int op = insn.getOpcode();
-				if (op < 0) {
-					continue;
-				}
-
-				if (op == Opcodes.GOTO && isFallthroughGoto((JumpInsnNode) insn)) {
-					insns.remove(insn);
-					totalRemoved++;
-					changed = true;
-					break;
-				}
-
-				if (i + 1 < insns.size()) {
-					AbstractInsnNode next = insns.get(i + 1);
-					int nextOp = next.getOpcode();
-
-					// 1. Dead single-slot push + POP
-					if (nextOp == Opcodes.POP && isPureCat1Push(insn)) {
-						insns.remove(insn);
-						insns.remove(next);
-						totalRemoved += 2;
-						changed = true;
-						break;
-					}
-
-					// 2. Dead double-slot push + POP2
-					if (nextOp == Opcodes.POP2 && isPureCat2Push(insn)) {
-						insns.remove(insn);
-						insns.remove(next);
-						totalRemoved += 2;
-						changed = true;
-						break;
-					}
-
-					// 3. DUP + POP
-					if (op == Opcodes.DUP && nextOp == Opcodes.POP) {
-						insns.remove(insn);
-						insns.remove(next);
-						totalRemoved += 2;
-						changed = true;
-						break;
-					}
-
-					// 4. Pure unary cat-1 op + POP -> POP
-					if (nextOp == Opcodes.POP && isPureUnaryCat1(op)) {
-						insns.remove(insn);
-						totalRemoved++;
-						changed = true;
-						break;
-					}
-
-					// 5. Pure binary cat-1 op + POP -> POP, POP
-					if (nextOp == Opcodes.POP && isPureBinaryCat1(op)) {
-						insns.insertBefore(insn, new InsnNode(Opcodes.POP));
-						insns.remove(insn);
-						changed = true;
-						break;
-					}
-
-					// 6. Dead fresh array initializer + POP
-					if (isPureIntPush(insn) && (nextOp == Opcodes.NEWARRAY || nextOp == Opcodes.ANEWARRAY)) {
-						int removed = tryRemoveDeadArrayInit(insns, i);
-						if (removed > 0) {
-							totalRemoved += removed;
-							changed = true;
-							break;
-						}
-					}
-				}
+		InsnList code = method.instructions;
+		int before = code.size();
+		DiscardedExpressionPass.remove(method);
+		for (AbstractInsnNode insn = code.getFirst(); insn != null; ) {
+			AbstractInsnNode next = insn.getNext();
+			int op = insn.getOpcode();
+			if (op < 0 || next == null) {
+				insn = next;
+				continue;
 			}
-		} while (changed);
-		return totalRemoved;
+			int after = next.getOpcode();
+			if ((op == GOTO && isFallthroughGoto((JumpInsnNode) insn)) ||
+					(op == NOP && (after >= 0 || insn.getPrevious() == null || insn.getPrevious().getOpcode() >= 0))) {
+				insn = remove(code, insn, next);
+			} else if ((after == POP && (op == DUP || isPureCat1Push(insn))) ||
+					(after == POP2 && (op == DUP2 || isPureCat2Push(insn)))) {
+				insn = remove(code, insn, next.getNext());
+			} else if (after == POP && isPureUnaryCat1(op)) {
+				insn = remove(code, insn, next);
+			} else if (after == POP && isPureBinaryCat1(op)) {
+				AbstractInsnNode prev = insn.getPrevious();
+				code.set(insn, new InsnNode(POP));
+				insn = prev != null ? prev : next;
+			} else if (after == NEWARRAY && intLiteral(insn) != null) {
+				AbstractInsnNode pop = deadArrayEnd(insn, (IntInsnNode) next);
+				insn = pop == null ? next : remove(code, insn, pop.getNext());
+			} else insn = next;
+		}
+		DiscardedExpressionPass.remove(method);
+		return before - code.size();
 	}
 
-	private static int tryRemoveDeadArrayInit(@Nonnull InsnList insns, int startIndex) {
-		int idx = startIndex + 2;
-		int size = insns.size();
-		while (idx + 3 < size) {
-			AbstractInsnNode d = insns.get(idx);
-			AbstractInsnNode arrIdx = insns.get(idx + 1);
-			AbstractInsnNode val = insns.get(idx + 2);
-			AbstractInsnNode store = insns.get(idx + 3);
-			if (d.getOpcode() == Opcodes.DUP
-					&& isPureIntPush(arrIdx)
-					&& isPureCat1Push(val)
-					&& isCat1ArrayStore(store.getOpcode())) {
-				idx += 4;
-			} else {
-				break;
-			}
+	// Back up one instruction to consider newly adjacent producers. Never cross a label.
+	private static AbstractInsnNode remove(InsnList code, AbstractInsnNode start, AbstractInsnNode end) {
+		AbstractInsnNode previous = start.getPrevious();
+		if (previous != null && previous.getOpcode() < 0 && end != null && end.getOpcode() < 0)
+			code.insertBefore(start, new InsnNode(NOP));
+		while (start != end) {
+			AbstractInsnNode next = start.getNext();
+			code.remove(start);
+			start = next;
 		}
-		if (idx < size && insns.get(idx).getOpcode() == Opcodes.POP) {
-			List<AbstractInsnNode> toRemove = new ArrayList<>(idx - startIndex + 1);
-			for (int k = startIndex; k <= idx; k++) {
-				toRemove.add(insns.get(k));
-			}
-			for (AbstractInsnNode node : toRemove) {
-				insns.remove(node);
-			}
-			return toRemove.size();
-		}
-		return 0;
+		return previous == null ? end : previous;
 	}
 
-	private static boolean isFallthroughGoto(@Nonnull JumpInsnNode jump) {
-		AbstractInsnNode cur = jump.getNext();
-		while (cur != null) {
-			if (cur == jump.label) {
-				return true;
-			}
-			if (cur.getOpcode() >= 0) {
-				return false;
-			}
-			cur = cur.getNext();
+	// Require a known nonnegative size, matching primitive stores and in-bounds indices. An arbitrary
+	// ILOAD count can throw, and ANEWARRAY/AASTORE can resolve a class or fail an array store check.
+	private static AbstractInsnNode deadArrayEnd(AbstractInsnNode count, IntInsnNode allocation) {
+		int length = intLiteral(count);
+		if (length < 0 || length > 1_000_000) return null;
+		int store = switch (allocation.operand) {
+			case T_BYTE, T_BOOLEAN -> BASTORE;
+			case T_CHAR -> CASTORE;
+			case T_SHORT -> SASTORE;
+			case T_INT -> IASTORE;
+			case T_LONG -> LASTORE;
+			case T_FLOAT -> FASTORE;
+			case T_DOUBLE -> DASTORE;
+			default -> -1;
+		};
+		AbstractInsnNode cursor = allocation.getNext();
+		while (cursor != null && cursor.getOpcode() == DUP) {
+			AbstractInsnNode index = cursor.getNext();
+			if (index == null || index.getNext() == null) return null;
+			Integer i = intLiteral(index);
+			AbstractInsnNode value = index.getNext();
+			if (i == null || i < 0 || i >= length || value.getNext() == null || value.getNext().getOpcode() != store)
+				return null;
+			if (store == LASTORE || store == DASTORE ? !isPureCat2Push(value) : !isPureCat1Push(value)) return null;
+			cursor = value.getNext().getNext();
 		}
+		return cursor != null && cursor.getOpcode() == POP ? cursor : null;
+	}
+
+	private static boolean isFallthroughGoto(JumpInsnNode jump) {
+		for (AbstractInsnNode cur = jump.getNext(); cur != null && cur.getOpcode() < 0; cur = cur.getNext())
+			if (cur == jump.label) return true;
 		return false;
 	}
 
-	private static boolean isPureCat1Push(@Nonnull AbstractInsnNode insn) {
+	private static Integer intLiteral(AbstractInsnNode insn) {
 		int op = insn.getOpcode();
-		if (op == Opcodes.LDC) {
-			Object cst = ((LdcInsnNode) insn).cst;
-			return !(cst instanceof Long || cst instanceof Double);
-		}
-		return switch (op) {
-			case Opcodes.ACONST_NULL,
-					Opcodes.ICONST_M1, Opcodes.ICONST_0, Opcodes.ICONST_1, Opcodes.ICONST_2,
-					Opcodes.ICONST_3, Opcodes.ICONST_4, Opcodes.ICONST_5,
-					Opcodes.FCONST_0, Opcodes.FCONST_1, Opcodes.FCONST_2,
-					Opcodes.BIPUSH, Opcodes.SIPUSH,
-					Opcodes.ILOAD, Opcodes.FLOAD, Opcodes.ALOAD -> true;
+		if (op >= ICONST_M1 && op <= ICONST_5) return op - ICONST_0;
+		if (op == BIPUSH || op == SIPUSH) return ((IntInsnNode) insn).operand;
+		if (insn instanceof LdcInsnNode literal && literal.cst instanceof Integer n) return n;
+		return null;
+	}
+
+	private static boolean isPureCat1Push(AbstractInsnNode insn) {
+		if (insn instanceof LdcInsnNode load)
+			return load.cst instanceof Integer || load.cst instanceof Float || load.cst instanceof String;
+		return switch (insn.getOpcode()) {
+			case ACONST_NULL, ICONST_M1, ICONST_0, ICONST_1, ICONST_2, ICONST_3, ICONST_4, ICONST_5,
+					FCONST_0, FCONST_1, FCONST_2, BIPUSH, SIPUSH, ILOAD, FLOAD, ALOAD -> true;
 			default -> false;
 		};
 	}
 
-	private static boolean isPureCat2Push(@Nonnull AbstractInsnNode insn) {
-		int op = insn.getOpcode();
-		if (op == Opcodes.LDC) {
-			Object cst = ((LdcInsnNode) insn).cst;
-			return cst instanceof Long || cst instanceof Double;
-		}
-		return switch (op) {
-			case Opcodes.LCONST_0, Opcodes.LCONST_1,
-					Opcodes.DCONST_0, Opcodes.DCONST_1,
-					Opcodes.LLOAD, Opcodes.DLOAD -> true;
-			default -> false;
-		};
-	}
-
-	private static boolean isPureIntPush(@Nonnull AbstractInsnNode insn) {
-		int op = insn.getOpcode();
-		if (op == Opcodes.LDC) {
-			return ((LdcInsnNode) insn).cst instanceof Integer;
-		}
-		return switch (op) {
-			case Opcodes.ICONST_M1, Opcodes.ICONST_0, Opcodes.ICONST_1, Opcodes.ICONST_2,
-					Opcodes.ICONST_3, Opcodes.ICONST_4, Opcodes.ICONST_5,
-					Opcodes.BIPUSH, Opcodes.SIPUSH,
-					Opcodes.ILOAD -> true;
+	private static boolean isPureCat2Push(AbstractInsnNode insn) {
+		if (insn instanceof LdcInsnNode load) return load.cst instanceof Long || load.cst instanceof Double;
+		return switch (insn.getOpcode()) {
+			case LCONST_0, LCONST_1, DCONST_0, DCONST_1, LLOAD, DLOAD -> true;
 			default -> false;
 		};
 	}
 
 	private static boolean isPureUnaryCat1(int op) {
 		return switch (op) {
-			case Opcodes.INEG, Opcodes.FNEG,
-					Opcodes.I2B, Opcodes.I2C, Opcodes.I2S,
-					Opcodes.I2F, Opcodes.F2I -> true;
+			case INEG, FNEG, I2B, I2C, I2S, I2F, F2I -> true;
 			default -> false;
 		};
 	}
 
 	private static boolean isPureBinaryCat1(int op) {
 		return switch (op) {
-			case Opcodes.IADD, Opcodes.ISUB, Opcodes.IMUL,
-					Opcodes.ISHL, Opcodes.ISHR, Opcodes.IUSHR,
-					Opcodes.IAND, Opcodes.IOR, Opcodes.IXOR,
-					Opcodes.FADD, Opcodes.FSUB, Opcodes.FMUL,
-					Opcodes.FDIV, Opcodes.FREM -> true;
-			default -> false;
-		};
-	}
-
-	private static boolean isCat1ArrayStore(int op) {
-		return switch (op) {
-			case Opcodes.BASTORE, Opcodes.CASTORE, Opcodes.SASTORE,
-					Opcodes.IASTORE, Opcodes.FASTORE, Opcodes.AASTORE -> true;
+			case IADD, ISUB, IMUL, ISHL, ISHR, IUSHR, IAND, IOR, IXOR,
+					FADD, FSUB, FMUL, FDIV, FREM, FCMPL, FCMPG -> true;
 			default -> false;
 		};
 	}

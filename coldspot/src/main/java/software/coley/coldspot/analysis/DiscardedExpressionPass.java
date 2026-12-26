@@ -40,7 +40,7 @@ public final class DiscardedExpressionPass {
 	}
 
 	// Walk backwards in stack slots. A label, stack shuffle, or unrecognized producer ends the proof.
-	private static AbstractInsnNode findStart(AbstractInsnNode insn, int needed) {
+	static AbstractInsnNode findStart(AbstractInsnNode insn, int needed) {
 		for (; insn != null; insn = insn.getPrevious()) {
 			int produced = 1;
 			int consumed = 0;
@@ -51,10 +51,11 @@ public final class DiscardedExpressionPass {
 				case LDC -> {
 					Object c = ((LdcInsnNode) insn).cst;
 					if (c instanceof Long || c instanceof Double) produced = 2;
-					else if (!(c instanceof Integer || c instanceof Float)) return null;
+					else if (!(c instanceof Integer || c instanceof Float || c instanceof String)) return null;
 				}
 				case IADD, ISUB, IMUL, IXOR, IAND, IOR, ISHL, ISHR, IUSHR,
-						FADD, FSUB, FMUL, FDIV, FREM -> consumed = 2;
+						FADD, FSUB, FMUL, FDIV, FREM, FCMPL, FCMPG -> consumed = 2;
+				case LCMP, DCMPL, DCMPG -> consumed = 4;
 				case LADD, LSUB, LMUL, LXOR, LAND, LOR, DADD, DSUB, DMUL, DDIV, DREM -> {
 					produced = 2;
 					consumed = 4;

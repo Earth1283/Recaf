@@ -2,19 +2,22 @@ package software.coley.coldspot.value;
 
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.analysis.Value;
 
 import java.util.Objects;
 
 /**
  * Abstract/concrete value lattice for ColdSpot execution.
  */
-public sealed interface ColdValue permits
+public sealed interface ColdValue extends Value permits
 		ColdValue.ConcreteInt,
 		ColdValue.ConcreteLong,
 		ColdValue.ConcreteFloat,
 		ColdValue.ConcreteDouble,
 		ColdValue.AbstractInt,
 		ColdValue.AbstractLong,
+		ColdValue.ReturnAddress,
 		ColdValue.NullRef,
 		ColdValue.ObjectRef,
 		ColdValue.UnknownValue {
@@ -24,6 +27,11 @@ public sealed interface ColdValue permits
 	 */
 	@Nonnull
 	ValueKind kind();
+
+	@Override
+	default int getSize() {
+		return kind().category();
+	}
 
 	/**
 	 * @return Provenance DAG of this value.
@@ -48,6 +56,27 @@ public sealed interface ColdValue permits
 	 */
 	@Nonnull
 	ColdValue withProvenance(@Nonnull Provenance provenance);
+
+	/** Descriptor-correct top value, retaining the declared reference bound for objects and arrays. */
+	@Nonnull
+	static ColdValue unknown(@Nonnull Type type, @Nonnull Provenance provenance) {
+		String bound = type.getSort() == Type.OBJECT || type.getSort() == Type.ARRAY ? type.getInternalName() : null;
+		return new UnknownValue(ValueKind.fromAsmType(type), bound, provenance);
+	}
+
+	/** JVM narrowing on array/field stores and IRETURN. */
+	@Nonnull
+	static ColdValue narrow(@Nonnull ColdValue value, @Nonnull String descriptor) {
+		if (value.kind() != ValueKind.INT) return value;
+		IntDomain domain = switch (descriptor) {
+			case "Z" -> IntDomain.fromValue(value).and(IntDomain.constant(1));
+			case "B" -> IntDomain.fromValue(value).i2b();
+			case "C" -> IntDomain.fromValue(value).i2c();
+			case "S" -> IntDomain.fromValue(value).i2s();
+			default -> null;
+		};
+		return domain == null ? value : ofIntDomain(domain, value.provenance());
+	}
 
 	/**
 	 * Constructs the tightest {@link ColdValue} for an {@link IntDomain}.
@@ -111,10 +140,14 @@ public sealed interface ColdValue permits
 				&& Double.doubleToRawLongBits(da.value()) == Double.doubleToRawLongBits(db.value())) {
 			return new ConcreteDouble(da.value(), merged);
 		}
+		if (a instanceof ReturnAddress ra && b instanceof ReturnAddress rb && ra.pc == rb.pc) {
+			return new ReturnAddress(ra.pc, merged);
+		}
 		if (a instanceof NullRef && b instanceof NullRef) {
 			return new NullRef(merged);
 		}
-		if (a instanceof ObjectRef oa && b instanceof ObjectRef ob && oa.heapId() == ob.heapId()) {
+		if (a instanceof ObjectRef oa && b instanceof ObjectRef ob && oa.heapId() == ob.heapId()
+				&& oa.internalType().equals(ob.internalType())) {
 			return new ObjectRef(oa.heapId(), oa.internalType(), merged);
 		}
 		boolean bothNonNull = a.kind() == ValueKind.REFERENCE && isGuaranteedNonNull(a) && isGuaranteedNonNull(b);
@@ -134,7 +167,7 @@ public sealed interface ColdValue permits
 		return new UnknownValue(a.kind(), commonType, bothNonNull, merged);
 	}
 
-	private static boolean isGuaranteedNonNull(@Nonnull ColdValue value) {
+	static boolean isGuaranteedNonNull(@Nonnull ColdValue value) {
 		return value instanceof ObjectRef || (value instanceof UnknownValue u && u.nonNull());
 	}
 
@@ -203,6 +236,19 @@ public sealed interface ColdValue permits
 		@Override
 		public ColdValue withProvenance(@Nonnull Provenance provenance) {
 			return new ConcreteDouble(value, provenance);
+		}
+	}
+
+	/** The instruction following a legacy JSR. It is a category-one value, distinct from an object. */
+	record ReturnAddress(int pc, @Nonnull Provenance provenance) implements ColdValue {
+		@Override
+		public @Nonnull ValueKind kind() {
+			return ValueKind.RETURN_ADDRESS;
+		}
+
+		@Override
+		public @Nonnull ColdValue withProvenance(@Nonnull Provenance provenance) {
+			return new ReturnAddress(pc, provenance);
 		}
 	}
 

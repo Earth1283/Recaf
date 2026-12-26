@@ -3,3 +3,32 @@ apply plugin: 'java-library'
 dependencies {
     api(libs.bundles.asm)
 }
+
+tasks.register('simplifyJar', JavaExec) {
+    group = 'application'
+    description = 'Simplify a JAR or directory of JARs into a separate output (-Pinput=... -Poutput=...).'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'software.coley.coldspot.jar.ColdSpotCli'
+    workingDir = rootProject.projectDir
+    maxHeapSize = '1536m'
+    doFirst {
+        args providers.gradleProperty('input').get(), providers.gradleProperty('output').get()
+        if (providers.gradleProperty('removeDeadMembers').map { it.toBoolean() }.getOrElse(false)) {
+            args '--remove-dead-members'
+        }
+    }
+}
+
+// The local plugin corpus is not distributed with Recaf. Keep this opt-in and sequential.
+tasks.register('realJars', Test) {
+    group = 'verification'
+    description = 'Round-trip every real-jars fixture through ColdSpot, including embedded archives.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching 'software.coley.coldspot.RealJarsTest' }
+    inputs.dir(rootProject.file('real-jars'))
+    systemProperty 'coldspot.realJars', rootProject.file('real-jars').absolutePath
+    maxHeapSize = '1536m'
+    testLogging { showStandardStreams = true }
+}

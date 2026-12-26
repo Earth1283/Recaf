@@ -49,6 +49,13 @@ public final class BuiltinTransformationPresets {
 			new TransformationPreset.TransformerPreset(VariableFoldingTransformer.class.getName(), Map.of())),
 			6, false, TransformationPreset.ScopeMode.NONE, List.of());
 
+	/** Run the whole-program ColdSpot pipeline once. It iterates each method to a local fixed point. */
+	public static final TransformationPreset COLDSPOT = new TransformationPreset(List.of(
+			new TransformationPreset.TransformerPreset(ColdSpotSimplificationTransformer.class.getName(), Map.of(
+					ColdSpotSimplificationTransformer.KEY_WHOLE_PROGRAM, true,
+					ColdSpotSimplificationTransformer.KEY_REMOVE_DEAD_METHODS, false))),
+			1, false, TransformationPreset.ScopeMode.NONE, List.of());
+
 	/** Integer dispatcher unflattening, followed by ordinary folding and cleanup. */
 	public static final TransformationPreset CONTROL_FLOW_SIMPLIFICATION = new TransformationPreset(List.of(
 			new TransformationPreset.TransformerPreset(TryCatchRepairTransformer.class.getName(), Map.of()),

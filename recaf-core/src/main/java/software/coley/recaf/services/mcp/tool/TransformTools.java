@@ -60,6 +60,9 @@ public class TransformTools implements McpToolProvider {
 			new BuiltinPreset("skidfuscator",
 					"Java-level Skidfuscator cleanup (stack simplification, XOR inlining, static values, invokedynamic, control flow).",
 					BuiltinTransformationPresets.SKIDFUSCATOR_SIMPLIFICATION),
+			new BuiltinPreset("coldspot",
+					"Fold constants and remove dead code across the primary JAR with ColdSpot. Keeps member declarations.",
+					BuiltinTransformationPresets.COLDSPOT),
 			new BuiltinPreset("control-flow",
 					"Stack and local dispatcher simplification, try-catch repair, algebraic/opaque folding, dead & empty flow cleanup.",
 					BuiltinTransformationPresets.CONTROL_FLOW_SIMPLIFICATION),
@@ -93,7 +96,7 @@ public class TransformTools implements McpToolProvider {
 						"string and invokedynamic resolution, illegal-name fixes and more. Use the 'identifier' with transform_run.",
 				McpAccess.READ, McpToolSchema.create(), this::list);
 		registry.add("transform_presets",
-				"List built-in and saved transformer presets (e.g. skidfuscator, control-flow, obfuscated-plugin, bitwise).",
+				"List built-in and saved transformer presets (e.g. skidfuscator, coldspot, control-flow, obfuscated-plugin, bitwise).",
 				McpAccess.READ, McpToolSchema.create(), this::listPresets);
 		registry.add("transform_run",
 				"Run deobfuscation transformers over the workspace. Give 'transformers' (identifiers from transform_list) " +

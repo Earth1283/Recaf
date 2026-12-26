@@ -21,7 +21,7 @@ import java.util.Set;
  * 		Joined return value across all reached return sites, or {@code null} for {@code void} methods
  * 		or methods that never returned normally.
  * @param finalHeap
- * 		Heap state after execution (or the last completed path).
+ * 		Heap at normal return with statics joined across paths. Other objects are path-local.
  * @param producedValues
  * 		Joined value produced at each observed instruction site.
  * @param producedStrings
@@ -37,6 +37,12 @@ import java.util.Set;
  * @param truncatedByBudget
  * 		{@code true} if execution hit {@link ColdConfig#maxSteps()}, {@link ColdConfig#maxCallDepth()},
  * 		or {@link ColdConfig#maxBranchVisits()}.
+ * @param returnedNormally
+ * 		Whether any path reached a normal return, including void returns.
+ * @param exceptionalExit
+ * 		Whether any path could escape via an uncaught exception.
+ * @param externalEffects
+ * 		Whether the execution could affect state outside the root method or its own class initializer.
  * @param stepsExecuted
  * 		Total bytecode instructions executed.
  */
@@ -52,8 +58,21 @@ public record ExecutionResult(
 		@Nonnull Set<MethodKey> calledMethods,
 		@Nonnull Map<MethodKey, ObservedCallArgs> observedCallArgs,
 		boolean truncatedByBudget,
-		int stepsExecuted
+		int stepsExecuted,
+		boolean returnedNormally,
+		boolean exceptionalExit,
+		boolean externalEffects
 ) {
+	/** Compatibility constructor for clients supplying instruction facts directly. */
+	public ExecutionResult(ColdValue returnValue, ColdHeap finalHeap, Map<InstructionSite, ColdValue> producedValues,
+	                       Map<InstructionSite, String> producedStrings, Map<InstructionSite, BranchOutcome> branchOutcomes,
+	                       Map<InstructionSite, Set<LabelNode>> switchTargets, Set<InstructionSite> reachedSites,
+	                       Set<InstructionSite> impureCallSites, Set<MethodKey> calledMethods,
+	                       Map<MethodKey, ObservedCallArgs> observedCallArgs, boolean truncatedByBudget, int stepsExecuted) {
+		this(returnValue, finalHeap, producedValues, producedStrings, branchOutcomes, switchTargets, reachedSites, impureCallSites,
+				calledMethods, observedCallArgs, truncatedByBudget, stepsExecuted, returnValue != null, false, !impureCallSites.isEmpty());
+	}
+
 	public ExecutionResult {
 		producedValues = Collections.unmodifiableMap(producedValues);
 		producedStrings = Collections.unmodifiableMap(producedStrings);

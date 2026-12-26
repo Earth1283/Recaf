@@ -4,17 +4,34 @@ import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.ClassNode;
+import software.coley.coldspot.jar.ColdSpotJar;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.HashMap;
+import java.nio.file.Path;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
  * Simple in-memory {@link ClassResolver} backed by a {@link Map}.
  */
 public final class MapClassResolver implements ClassResolver {
-	private final Map<String, ClassNode> classes = new HashMap<>();
+	private final Map<String, ClassNode> classes = new LinkedHashMap<>();
+
+	/** Register a JAR's base classes, keeping embedded archives and versioned variants isolated. */
+	@Nonnull
+	public MapClassResolver addJar(@Nonnull Path jar) throws IOException {
+		ColdSpotJar.read(jar).classes().forEach(this::addClass);
+		return this;
+	}
+
+	/** All registered definitions in insertion order. */
+	@Nonnull
+	public Collection<ClassNode> classes() {
+		return Collections.unmodifiableCollection(classes.values());
+	}
 
 	/**
 	 * Registers an already-parsed {@link ClassNode}.

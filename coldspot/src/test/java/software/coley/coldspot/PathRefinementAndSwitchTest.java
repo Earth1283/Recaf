@@ -6,6 +6,9 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -19,6 +22,7 @@ import software.coley.coldspot.value.IntDomain;
 import software.coley.coldspot.value.LongDomain;
 import software.coley.coldspot.vm.ColdSpotVm;
 import software.coley.coldspot.vm.ExecutionResult;
+import software.coley.coldspot.vm.LocalFlowAnalysis;
 import software.coley.coldspot.vm.MapClassResolver;
 
 import java.io.IOException;
@@ -55,6 +59,25 @@ class PathRefinementAndSwitchTest {
 				return 7;
 			}
 			return 7;
+		}
+
+		static int sharedCase(int x) {
+			return switch (x) {
+				case -2, 4 -> (x & 1) != 0 ? -1234 : 42;
+				case 1 -> x != 1 ? -4321 : 42;
+				case Integer.MAX_VALUE -> x < 0 ? -1234 : 42;
+				default -> 42;
+			};
+		}
+
+		static int consecutiveCases(int x) {
+			return switch (x) {
+				case 1, 2 -> x > 2 ? -2000 : 42;
+				case 3 -> x == 3 ? 42 : -3000;
+				case 4 -> x == 4 ? 42 : -4000;
+				case 5 -> x == 5 ? 42 : -5000;
+				default -> 42;
+			};
 		}
 
 		static int tableSwitchMasked(int x) {
@@ -172,6 +195,56 @@ class PathRefinementAndSwitchTest {
 		}
 
 		verifyClass(cn);
+	}
+
+	@Test
+	void narrowsTheSelectorForEachIncomingSwitchEdge() throws IOException {
+		MapClassResolver resolver = new MapClassResolver().addClass(PathFixture.class);
+		ClassNode owner = resolver.resolve(Type.getInternalName(PathFixture.class));
+		for (String name : List.of("sharedCase", "consecutiveCases")) {
+			MethodNode method = findMethod(owner, name, "(I)I");
+			var result = new ColdSpotVm(resolver).analyzeMethod(owner, method);
+			assertThat(result.truncatedByBudget()).isFalse();
+			assertThat(((ColdValue.ConcreteInt) result.returnValue()).value()).isEqualTo(42);
+			assertThat(new DeadBranchEliminationPass().eliminate(owner, method, result)).isPositive();
+			for (AbstractInsnNode node : method.instructions) {
+				if (node instanceof JumpInsnNode jump) assertThat(jump.getOpcode()).isEqualTo(Opcodes.GOTO);
+			}
+		}
+		verifyClass(owner);
+	}
+
+	@Test
+	void bypassesGotoChainsAndRetainsInfiniteLoops() {
+		MethodNode method = new MethodNode(Opcodes.ACC_STATIC, "chain", "()V", null, null);
+		LabelNode a = new LabelNode(), b = new LabelNode(), c = new LabelNode(), end = new LabelNode();
+		var code = method.instructions;
+		code.add(new InsnNode(Opcodes.ICONST_0));
+		code.add(new JumpInsnNode(Opcodes.IFEQ, a));
+		code.add(new JumpInsnNode(Opcodes.GOTO, b));
+		code.add(a);
+		code.add(new JumpInsnNode(Opcodes.GOTO, b));
+		code.add(b);
+		code.add(new JumpInsnNode(Opcodes.GOTO, c));
+		code.add(c);
+		code.add(new JumpInsnNode(Opcodes.GOTO, end));
+		code.add(end);
+		code.add(new InsnNode(Opcodes.RETURN));
+		method.maxStack = 1;
+		var pass = new DeadBranchEliminationPass();
+		var noEvidence = new LocalFlowAnalysis(java.util.Map.of(), java.util.Map.of(), java.util.Map.of());
+		assertThat(pass.eliminate(method, noEvidence)).isPositive();
+		new StackCleanupPass().cleanup(method);
+		for (AbstractInsnNode node : code) assertThat(node).isNotInstanceOf(JumpInsnNode.class);
+
+		code.clear();
+		code.add(a = new LabelNode());
+		code.add(new JumpInsnNode(Opcodes.GOTO, b = new LabelNode()));
+		code.add(b);
+		code.add(new JumpInsnNode(Opcodes.GOTO, a));
+		pass.eliminate(method, noEvidence);
+		new StackCleanupPass().cleanup(method);
+		assertThat(code.getLast().getOpcode()).isEqualTo(Opcodes.GOTO);
 	}
 
 	@Test

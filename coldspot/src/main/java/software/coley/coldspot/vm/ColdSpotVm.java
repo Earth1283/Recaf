@@ -9,6 +9,7 @@ import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.IntInsnNode;
@@ -38,6 +39,7 @@ import software.coley.coldspot.value.ValueKind;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -47,14 +49,19 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static software.coley.coldspot.vm.ClassHierarchy.findMethod;
+import static software.coley.coldspot.vm.JvmOperations.*;
+
 /**
  * Sandboxed partial-evaluating / abstract JVM bytecode interpreter.
  */
 public final class ColdSpotVm {
 	private static final int MAX_QUEUED_STATES = 64;
 	private final ClassResolver resolver;
+	private final ClassHierarchy hierarchy;
 	private final ColdConfig config;
 	private final boolean trackInstructions;
+	private final boolean trackProvenance;
 
 	public ColdSpotVm(@Nonnull ClassResolver resolver) {
 		this(resolver, ColdConfig.DEFAULT);
@@ -74,14 +81,26 @@ public final class ColdSpotVm {
 	 * 		analysis only needs the heap, call edges, and observed arguments.
 	 */
 	public ColdSpotVm(@Nonnull ClassResolver resolver, @Nonnull ColdConfig config, boolean trackInstructions) {
+		this(resolver, config, trackInstructions, trackInstructions);
+	}
+
+	/** Collect instruction facts without allocating a provenance DAG for every intermediate value. */
+	@Nonnull
+	public static ColdSpotVm forOptimization(@Nonnull ClassResolver resolver, @Nonnull ColdConfig config) {
+		return new ColdSpotVm(resolver, config, true, false);
+	}
+
+	private ColdSpotVm(ClassResolver resolver, ColdConfig config, boolean trackInstructions, boolean trackProvenance) {
+		this.trackProvenance = trackProvenance;
 		this.resolver = resolver;
+		this.hierarchy = new ClassHierarchy(resolver);
 		this.config = config;
 		this.trackInstructions = trackInstructions;
 	}
 
 	@Nonnull
 	private Provenance provenanceAt(@Nonnull InstructionSite site, Provenance... dependencies) {
-		return trackInstructions ? Provenance.of(site, dependencies) : Provenance.EMPTY;
+		return trackProvenance ? Provenance.of(site, dependencies) : Provenance.EMPTY;
 	}
 
 	/**
@@ -98,11 +117,11 @@ public final class ColdSpotVm {
 		if (ownerNode == null) {
 			throw new IllegalArgumentException("Class not found: " + owner);
 		}
-		MethodNode methodNode = findMethod(ownerNode, name, desc);
-		if (methodNode == null) {
+		var resolved = hierarchy.resolveMethod(owner, name, desc);
+		if (resolved == null) {
 			throw new IllegalArgumentException("Method not found: " + owner + "." + name + desc);
 		}
-		return execute(ownerNode, methodNode, args);
+		return execute(resolved.owner(), resolved.method(), args);
 	}
 
 	/**
@@ -146,14 +165,13 @@ public final class ColdSpotVm {
 		} else {
 			args = new ArrayList<>(expectedArity);
 			if ((method.access & Opcodes.ACC_STATIC) == 0) {
-				args.add(new ColdValue.UnknownValue(ValueKind.REFERENCE, owner.name, Provenance.EMPTY));
+				args.add(new ColdValue.UnknownValue(ValueKind.REFERENCE, owner.name, true, Provenance.EMPTY));
 			}
 			for (Type argType : Type.getArgumentTypes(method.desc)) {
-				String knownType = argType.getSort() == Type.OBJECT ? argType.getInternalName() : null;
-				args.add(new ColdValue.UnknownValue(ValueKind.fromAsmType(argType), knownType, Provenance.EMPTY));
+				args.add(ColdValue.unknown(argType, Provenance.EMPTY));
 			}
 		}
-		return execute(owner, method, args, initialHeap);
+		return run(owner, method, args, initialHeap, true);
 	}
 
 	/**
@@ -178,29 +196,37 @@ public final class ColdSpotVm {
 			@Nonnull List<ColdValue> args,
 			@Nonnull ColdHeap initialHeap
 	) {
-		ExecContext ctx = new ExecContext();
-		Frame rootFrame = createFrame(owner, method, args, initialHeap.currentAllocationMark());
+		return run(owner, method, args, initialHeap, false);
+	}
 
-		Deque<Frame> initialStack = new ArrayDeque<>();
-		initialStack.push(rootFrame);
-
-		ArrayDeque<VmState> worklist = new ArrayDeque<>();
-		worklist.add(new VmState(initialStack, initialHeap, false));
-
+	private ExecutionResult run(ClassNode owner, MethodNode method, List<ColdValue> args, ColdHeap initialHeap,
+	                            boolean analysis) {
+		ExecContext ctx = new ExecContext(analysis && !"<clinit>".equals(method.name));
 		ColdHeap lastHeap = initialHeap;
-		while (!worklist.isEmpty()) {
-			if (ctx.stepsExecuted >= config.maxSteps()) {
-				ctx.truncatedByBudget = true;
-				break;
+		try {
+			Frame root = createFrame(owner, method, args, initialHeap.currentAllocationMark());
+			VmState initial = new VmState(initialHeap);
+			initial.callStack.push(root);
+			if ("<clinit>".equals(method.name)) {
+				prepareClass(initialHeap, owner);
+				initialHeap.markInitialized(owner.name);
+			} else if (!analysis) {
+				maybeTriggerClinit(initial, ctx, owner.name);
 			}
-			VmState state = worklist.poll();
-			lastHeap = state.heap;
-			runState(state, ctx, worklist);
+
+			ctx.worklist.add(initial);
+			while (!ctx.worklist.isEmpty() && !ctx.truncatedByBudget) {
+				VmState state = ctx.worklist.poll();
+				lastHeap = state.heap;
+				runState(state, ctx, ctx.worklist);
+			}
+		} catch (ExecutionLimit | ColdHeap.AllocationLimit exhausted) {
+			ctx.truncatedByBudget = true;
 		}
 
 		return new ExecutionResult(
 				ctx.returnValue,
-				lastHeap,
+				ctx.completedHeap != null ? ctx.completedHeap : lastHeap,
 				ctx.producedValues,
 				ctx.producedStrings,
 				ctx.branchOutcomes,
@@ -210,7 +236,10 @@ public final class ColdSpotVm {
 				ctx.calledMethods,
 				ctx.observedCallArgs,
 				ctx.truncatedByBudget,
-				ctx.stepsExecuted
+				ctx.stepsExecuted,
+				ctx.completedHeap != null,
+				ctx.exceptionalExit,
+				ctx.externalEffects
 		);
 	}
 
@@ -219,17 +248,14 @@ public final class ColdSpotVm {
 			@Nonnull ExecContext ctx,
 			@Nonnull ArrayDeque<VmState> worklist
 	) {
-		while (!state.callStack.isEmpty()) {
+		while (!state.callStack.isEmpty() && !ctx.truncatedByBudget) {
 			if (ctx.stepsExecuted >= config.maxSteps()) {
 				ctx.truncatedByBudget = true;
 				return;
 			}
 			Frame frame = state.callStack.peek();
 			InsnList insns = frame.method.instructions;
-			if (frame.pc < 0 || frame.pc >= insns.size()) {
-				state.callStack.pop();
-				continue;
-			}
+			if (frame.pc < 0 || frame.pc >= insns.size()) throw ExecutionLimit.INSTANCE;
 
 			AbstractInsnNode insn = insns.get(frame.pc);
 			int opcode = insn.getOpcode();
@@ -280,7 +306,12 @@ public final class ColdSpotVm {
 				}
 				case Opcodes.LDC -> {
 					LdcInsnNode ldc = (LdcInsnNode) insn;
-					pushProduced(frame, ctx, site, valueFromLdc(ldc.cst, state.heap, site));
+					ColdValue value = null;
+					if (ldc.cst instanceof ConstantDynamic dynamic) {
+						value = DynamicLinkage.constant(dynamic, state.heap, provenanceAt(site));
+						if (value == null) unknownCall(state, frame, ctx, site);
+					}
+					pushProduced(frame, ctx, site, value != null ? value : valueFromLdc(ldc.cst, state.heap, site));
 					frame.pc++;
 				}
 				case Opcodes.ILOAD, Opcodes.LLOAD, Opcodes.FLOAD, Opcodes.DLOAD, Opcodes.ALOAD -> {
@@ -309,143 +340,31 @@ public final class ColdSpotVm {
 					ctx.recordProduced(site, next);
 					frame.pc++;
 				}
-				case Opcodes.POP -> {
-					frame.pop();
+				case Opcodes.POP, Opcodes.POP2 -> {
+					frame.discard(opcode == Opcodes.POP ? 1 : 2);
 					frame.pc++;
 				}
-				case Opcodes.POP2 -> {
-					ColdValue top = frame.pop();
-					if (top.kind().category() == 1) {
-						frame.pop();
-					}
-					frame.pc++;
-				}
-				case Opcodes.DUP -> {
-					int o1 = frame.peekOrigin();
-					ColdValue v1 = frame.pop();
-					frame.push(v1, o1);
-					frame.push(v1, o1);
-					frame.pc++;
-				}
-				case Opcodes.DUP_X1 -> {
-					int o1 = frame.peekOrigin();
-					ColdValue v1 = frame.pop();
-					int o2 = frame.peekOrigin();
-					ColdValue v2 = frame.pop();
-					frame.push(v1, o1);
-					frame.push(v2, o2);
-					frame.push(v1, o1);
-					frame.pc++;
-				}
-				case Opcodes.DUP_X2 -> {
-					int o1 = frame.peekOrigin();
-					ColdValue v1 = frame.pop();
-					int o2 = frame.peekOrigin();
-					ColdValue v2 = frame.pop();
-					if (v2.kind().category() == 2) {
-						frame.push(v1, o1);
-						frame.push(v2, o2);
-						frame.push(v1, o1);
-					} else {
-						int o3 = frame.peekOrigin();
-						ColdValue v3 = frame.pop();
-						frame.push(v1, o1);
-						frame.push(v3, o3);
-						frame.push(v2, o2);
-						frame.push(v1, o1);
-					}
-					frame.pc++;
-				}
-				case Opcodes.DUP2 -> {
-					int o1 = frame.peekOrigin();
-					ColdValue v1 = frame.pop();
-					if (v1.kind().category() == 2) {
-						frame.push(v1, o1);
-						frame.push(v1, o1);
-					} else {
-						int o2 = frame.peekOrigin();
-						ColdValue v2 = frame.pop();
-						frame.push(v2, o2);
-						frame.push(v1, o1);
-						frame.push(v2, o2);
-						frame.push(v1, o1);
-					}
-					frame.pc++;
-				}
-				case Opcodes.DUP2_X1 -> {
-					int o1 = frame.peekOrigin();
-					ColdValue v1 = frame.pop();
-					int o2 = frame.peekOrigin();
-					ColdValue v2 = frame.pop();
-					if (v1.kind().category() == 2) {
-						frame.push(v1, o1);
-						frame.push(v2, o2);
-						frame.push(v1, o1);
-					} else {
-						int o3 = frame.peekOrigin();
-						ColdValue v3 = frame.pop();
-						frame.push(v2, o2);
-						frame.push(v1, o1);
-						frame.push(v3, o3);
-						frame.push(v2, o2);
-						frame.push(v1, o1);
-					}
-					frame.pc++;
-				}
-				case Opcodes.DUP2_X2 -> {
-					int o1 = frame.peekOrigin();
-					ColdValue v1 = frame.pop();
-					int o2 = frame.peekOrigin();
-					ColdValue v2 = frame.pop();
-					if (v1.kind().category() == 2) {
-						if (v2.kind().category() == 2) {
-							frame.push(v1, o1);
-							frame.push(v2, o2);
-							frame.push(v1, o1);
-						} else {
-							int o3 = frame.peekOrigin();
-							ColdValue v3 = frame.pop();
-							frame.push(v1, o1);
-							frame.push(v3, o3);
-							frame.push(v2, o2);
-							frame.push(v1, o1);
-						}
-					} else {
-						int o3 = frame.peekOrigin();
-						ColdValue v3 = frame.pop();
-						if (v3.kind().category() == 2) {
-							frame.push(v2, o2);
-							frame.push(v1, o1);
-							frame.push(v3, o3);
-							frame.push(v2, o2);
-							frame.push(v1, o1);
-						} else {
-							int o4 = frame.peekOrigin();
-							ColdValue v4 = frame.pop();
-							frame.push(v2, o2);
-							frame.push(v1, o1);
-							frame.push(v4, o4);
-							frame.push(v3, o3);
-							frame.push(v2, o2);
-							frame.push(v1, o1);
-						}
-					}
+				case Opcodes.DUP, Opcodes.DUP_X1, Opcodes.DUP_X2, Opcodes.DUP2, Opcodes.DUP2_X1, Opcodes.DUP2_X2 -> {
+					int width = opcode >= Opcodes.DUP2 ? 2 : 1;
+					int below = opcode - (width == 2 ? Opcodes.DUP2 : Opcodes.DUP);
+					frame.duplicate(width, below);
 					frame.pc++;
 				}
 				case Opcodes.SWAP -> {
-					int o1 = frame.peekOrigin();
-					ColdValue v1 = frame.pop();
-					int o2 = frame.peekOrigin();
-					ColdValue v2 = frame.pop();
-					frame.push(v1, o1);
-					frame.push(v2, o2);
+					frame.swap();
 					frame.pc++;
 				}
 				case Opcodes.IADD, Opcodes.ISUB, Opcodes.IMUL, Opcodes.IDIV, Opcodes.IREM,
 						Opcodes.ISHL, Opcodes.ISHR, Opcodes.IUSHR, Opcodes.IAND, Opcodes.IOR, Opcodes.IXOR -> {
+					int aOrigin = frame.peekOrigin(1), bOrigin = frame.peekOrigin();
 					ColdValue b = frame.pop();
 					ColdValue a = frame.pop();
-					pushProduced(frame, ctx, site, evalIntBinary(opcode, a, b, site));
+					if ((opcode == Opcodes.IDIV || opcode == Opcodes.IREM) && IntDomain.fromValue(b).contains(0)
+							&& fault(state, ctx, "java/lang/ArithmeticException", b instanceof ColdValue.ConcreteInt)) continue;
+					if (aOrigin >= 0 && aOrigin == bOrigin && (opcode == Opcodes.IXOR || opcode == Opcodes.ISUB))
+						pushProduced(frame, ctx, site, new ColdValue.ConcreteInt(0, provenanceAt(site, a.provenance(), b.provenance())));
+					else
+						pushProduced(frame, ctx, site, evalIntBinary(opcode, a, b, provenanceAt(site, a.provenance(), b.provenance())));
 					frame.pc++;
 				}
 				case Opcodes.INEG -> {
@@ -457,9 +376,18 @@ public final class ColdSpotVm {
 				}
 				case Opcodes.LADD, Opcodes.LSUB, Opcodes.LMUL, Opcodes.LDIV, Opcodes.LREM,
 						Opcodes.LSHL, Opcodes.LSHR, Opcodes.LUSHR, Opcodes.LAND, Opcodes.LOR, Opcodes.LXOR -> {
+					int aOrigin = frame.peekOrigin(1), bOrigin = frame.peekOrigin();
 					ColdValue b = frame.pop();
 					ColdValue a = frame.pop();
-					pushProduced(frame, ctx, site, evalLongBinary(opcode, a, b, site));
+					if (opcode == Opcodes.LDIV || opcode == Opcodes.LREM) {
+						LongDomain d = LongDomain.fromValue(b);
+						if (d.min() <= 0 && d.max() >= 0 && d.knownOnes() == 0 &&
+								fault(state, ctx, "java/lang/ArithmeticException", d.isConstant())) continue;
+					}
+					if (aOrigin >= 0 && aOrigin == bOrigin && (opcode == Opcodes.LXOR || opcode == Opcodes.LSUB))
+						pushProduced(frame, ctx, site, new ColdValue.ConcreteLong(0, provenanceAt(site, a.provenance(), b.provenance())));
+					else
+						pushProduced(frame, ctx, site, evalLongBinary(opcode, a, b, provenanceAt(site, a.provenance(), b.provenance())));
 					frame.pc++;
 				}
 				case Opcodes.LNEG -> {
@@ -472,7 +400,7 @@ public final class ColdSpotVm {
 				case Opcodes.FADD, Opcodes.FSUB, Opcodes.FMUL, Opcodes.FDIV, Opcodes.FREM -> {
 					ColdValue b = frame.pop();
 					ColdValue a = frame.pop();
-					pushProduced(frame, ctx, site, evalFloatBinary(opcode, a, b, site));
+					pushProduced(frame, ctx, site, evalFloatBinary(opcode, a, b, provenanceAt(site, a.provenance(), b.provenance())));
 					frame.pc++;
 				}
 				case Opcodes.FNEG -> {
@@ -487,7 +415,7 @@ public final class ColdSpotVm {
 				case Opcodes.DADD, Opcodes.DSUB, Opcodes.DMUL, Opcodes.DDIV, Opcodes.DREM -> {
 					ColdValue b = frame.pop();
 					ColdValue a = frame.pop();
-					pushProduced(frame, ctx, site, evalDoubleBinary(opcode, a, b, site));
+					pushProduced(frame, ctx, site, evalDoubleBinary(opcode, a, b, provenanceAt(site, a.provenance(), b.provenance())));
 					frame.pc++;
 				}
 				case Opcodes.DNEG -> {
@@ -503,13 +431,16 @@ public final class ColdSpotVm {
 						Opcodes.F2I, Opcodes.F2L, Opcodes.F2D, Opcodes.D2I, Opcodes.D2L, Opcodes.D2F,
 						Opcodes.I2B, Opcodes.I2C, Opcodes.I2S -> {
 					ColdValue a = frame.pop();
-					pushProduced(frame, ctx, site, evalConversion(opcode, a, site));
+					pushProduced(frame, ctx, site, evalConversion(opcode, a, provenanceAt(site, a.provenance())));
 					frame.pc++;
 				}
 				case Opcodes.LCMP, Opcodes.FCMPL, Opcodes.FCMPG, Opcodes.DCMPL, Opcodes.DCMPG -> {
+					boolean same = frame.peekOrigin() >= 0 && frame.peekOrigin() == frame.peekOrigin(1);
 					ColdValue b = frame.pop();
 					ColdValue a = frame.pop();
-					pushProduced(frame, ctx, site, evalComparison(opcode, a, b, site));
+					Provenance p = provenanceAt(site, a.provenance(), b.provenance());
+					pushProduced(frame, ctx, site, opcode == Opcodes.LCMP && same
+							? new ColdValue.ConcreteInt(0, p) : evalComparison(opcode, a, b, p));
 					frame.pc++;
 				}
 				case Opcodes.IFEQ, Opcodes.IFNE, Opcodes.IFLT, Opcodes.IFGE, Opcodes.IFGT, Opcodes.IFLE,
@@ -527,8 +458,22 @@ public final class ColdSpotVm {
 					ColdValue b = frame.pop();
 					int aOrigin = frame.peekOrigin();
 					ColdValue a = frame.pop();
-					Boolean taken = evalBinaryJump(opcode, a, b);
+					Boolean taken = a == b || (aOrigin >= 0 && aOrigin == bOrigin)
+							? Boolean.valueOf(opcode == Opcodes.IF_ICMPEQ || opcode == Opcodes.IF_ICMPGE ||
+								opcode == Opcodes.IF_ICMPLE || opcode == Opcodes.IF_ACMPEQ)
+							: evalBinaryJump(opcode, a, b);
+					if (a instanceof ColdValue.ObjectRef left && b instanceof ColdValue.ObjectRef right &&
+							left.heapId() != right.heapId() && mayAlias(state.heap, left, right)) taken = null;
 					handleBinaryConditionalJump(state, frame, site, opcode, ji.label, a, aOrigin, b, bOrigin, taken, ctx, worklist);
+				}
+				case Opcodes.JSR -> {
+					pushProduced(frame, ctx, site, new ColdValue.ReturnAddress(frame.pc + 1, provenanceAt(site)));
+					frame.pc = frame.indexOf(((JumpInsnNode) insn).label);
+				}
+				case Opcodes.RET -> {
+					int slot = ((VarInsnNode) insn).var;
+					if (!(getLocal(frame, slot, opcode) instanceof ColdValue.ReturnAddress address)) throw ExecutionLimit.INSTANCE;
+					frame.pc = address.pc();
 				}
 				case Opcodes.GOTO -> {
 					JumpInsnNode ji = (JumpInsnNode) insn;
@@ -536,6 +481,7 @@ public final class ColdSpotVm {
 				}
 				case Opcodes.TABLESWITCH -> {
 					TableSwitchInsnNode ts = (TableSwitchInsnNode) insn;
+					int origin = frame.peekOrigin();
 					ColdValue key = frame.pop();
 					if (key instanceof ColdValue.ConcreteInt ci) {
 						int idx = ci.value() - ts.min;
@@ -543,11 +489,12 @@ public final class ColdSpotVm {
 						ctx.recordSwitchTarget(site, target);
 						frame.pc = frame.indexOf(target);
 					} else {
-						handleTableSwitch(state, frame, site, ts, key, ctx, worklist);
+						dispatchSwitchTargets(state, frame, site, origin, key, targets(ts, IntDomain.fromValue(key)), ctx);
 					}
 				}
 				case Opcodes.LOOKUPSWITCH -> {
 					LookupSwitchInsnNode ls = (LookupSwitchInsnNode) insn;
+					int origin = frame.peekOrigin();
 					ColdValue key = frame.pop();
 					if (key instanceof ColdValue.ConcreteInt ci) {
 						LabelNode target = ls.dflt;
@@ -560,94 +507,135 @@ public final class ColdSpotVm {
 						ctx.recordSwitchTarget(site, target);
 						frame.pc = frame.indexOf(target);
 					} else {
-						handleLookupSwitch(state, frame, site, ls, key, ctx, worklist);
+						dispatchSwitchTargets(state, frame, site, origin, key, targets(ls, IntDomain.fromValue(key)), ctx);
 					}
 				}
-				case Opcodes.NEWARRAY -> {
-					IntInsnNode ii = (IntInsnNode) insn;
-					ColdValue count = frame.pop();
-					Provenance p = provenanceAt(site, count.provenance());
-					String elemDesc = primitiveArrayElementDesc(ii.operand);
-					if (count instanceof ColdValue.ConcreteInt ci && ci.value() >= 0 && ci.value() <= 1_000_000) {
-						HeapObject.HeapArray arr = state.heap.newArray(elemDesc, ci.value());
-						pushProduced(frame, ctx, site, new ColdValue.ObjectRef(arr.id(), "[" + elemDesc, p));
+				case Opcodes.NEWARRAY, Opcodes.ANEWARRAY, Opcodes.MULTIANEWARRAY -> {
+					String desc;
+					int dims = 1;
+					if (insn instanceof MultiANewArrayInsnNode multi) {
+						desc = multi.desc;
+						dims = multi.dims;
+						if (dims < 1 || dims > 255 || dims > Type.getType(desc).getDimensions()) throw ExecutionLimit.INSTANCE;
+					} else if (insn instanceof TypeInsnNode array) {
+						desc = array.desc.startsWith("[") ? "[" + array.desc : "[L" + array.desc + ";";
 					} else {
-						pushProduced(frame, ctx, site, new ColdValue.UnknownValue(ValueKind.REFERENCE, "[" + elemDesc, p));
+						desc = "[" + primitiveArrayElementDesc(((IntInsnNode) insn).operand);
 					}
-					frame.pc++;
-				}
-				case Opcodes.ANEWARRAY -> {
-					TypeInsnNode ti = (TypeInsnNode) insn;
-					ColdValue count = frame.pop();
-					Provenance p = provenanceAt(site, count.provenance());
-					String arrayType = ti.desc.startsWith("[") ? "[" + ti.desc : "[L" + ti.desc + ";";
-					if (count instanceof ColdValue.ConcreteInt ci && ci.value() >= 0 && ci.value() <= 1_000_000) {
-						HeapObject.HeapArray arr = state.heap.newArray("L" + ti.desc + ";", ci.value());
-						pushProduced(frame, ctx, site, new ColdValue.ObjectRef(arr.id(), arrayType, p));
-					} else {
-						pushProduced(frame, ctx, site, new ColdValue.UnknownValue(ValueKind.REFERENCE, arrayType, p));
+					int[] counts = new int[dims];
+					Provenance[] deps = new Provenance[dims];
+					boolean negative = false;
+					boolean maybeNegative = false;
+					for (int i = dims - 1; i >= 0; i--) {
+						ColdValue count = frame.pop();
+						deps[i] = count.provenance();
+						IntDomain range = IntDomain.fromValue(count);
+						negative |= range.max() < 0;
+						maybeNegative |= range.min() < 0;
+						counts[i] = range.isConstant() ? range.min() : -1;
 					}
-					frame.pc++;
-				}
-				case Opcodes.MULTIANEWARRAY -> {
-					MultiANewArrayInsnNode ma = (MultiANewArrayInsnNode) insn;
-					Provenance[] deps = new Provenance[ma.dims];
-					for (int i = ma.dims - 1; i >= 0; i--) {
-						deps[i] = frame.pop().provenance();
-					}
-					pushProduced(frame, ctx, site, new ColdValue.UnknownValue(ValueKind.REFERENCE, ma.desc, provenanceAt(site, deps)));
+					if (maybeNegative && fault(state, ctx, "java/lang/NegativeArraySizeException", negative)) continue;
+					pushProduced(frame, ctx, site, allocateArray(state.heap, desc, counts, 0, provenanceAt(site, deps)));
 					frame.pc++;
 				}
 				case Opcodes.ARRAYLENGTH -> {
-					ColdValue arrVal = frame.pop();
-					Provenance p = provenanceAt(site, arrVal.provenance());
-					if (arrVal instanceof ColdValue.ObjectRef ref
-							&& state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapArray arr) {
-						pushProduced(frame, ctx, site, new ColdValue.ConcreteInt(arr.length(), p));
-					} else {
-						pushProduced(frame, ctx, site, new ColdValue.UnknownValue(ValueKind.INT, null, p));
-					}
+					ColdValue value = frame.pop();
+					if (nullFault(state, ctx, value)) continue;
+					Provenance p = provenanceAt(site, value.provenance());
+					if (value instanceof ColdValue.ObjectRef ref && state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapArray array)
+						pushProduced(frame, ctx, site, new ColdValue.ConcreteInt(array.length(), p));
+					else
+						pushProduced(frame, ctx, site, ColdValue.ofIntDomain(IntDomain.of(0, 0, 0, Integer.MAX_VALUE), p));
 					frame.pc++;
 				}
 				case Opcodes.IALOAD, Opcodes.LALOAD, Opcodes.FALOAD, Opcodes.DALOAD,
-						Opcodes.AALOAD, Opcodes.BALOAD, Opcodes.CALOAD, Opcodes.SALOAD -> {
-					ColdValue indexVal = frame.pop();
-					ColdValue arrVal = frame.pop();
-					Provenance p = provenanceAt(site, arrVal.provenance(), indexVal.provenance());
-					ValueKind kind = arrayLoadKind(opcode);
-					if (arrVal instanceof ColdValue.ObjectRef ref
-							&& indexVal instanceof ColdValue.ConcreteInt idx
-							&& state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapArray arr
-							&& idx.value() >= 0 && idx.value() < arr.length()) {
-						ColdValue elem = arr.elements()[idx.value()];
-						pushProduced(frame, ctx, site, elem.withProvenance(Provenance.merge(p, elem.provenance())));
-					} else {
-						pushProduced(frame, ctx, site, new ColdValue.UnknownValue(kind, null, p));
-					}
-					frame.pc++;
-				}
-				case Opcodes.IASTORE, Opcodes.LASTORE, Opcodes.FASTORE, Opcodes.DASTORE,
+						Opcodes.AALOAD, Opcodes.BALOAD, Opcodes.CALOAD, Opcodes.SALOAD,
+						Opcodes.IASTORE, Opcodes.LASTORE, Opcodes.FASTORE, Opcodes.DASTORE,
 						Opcodes.AASTORE, Opcodes.BASTORE, Opcodes.CASTORE, Opcodes.SASTORE -> {
-					ColdValue val = frame.pop();
-					ColdValue indexVal = frame.pop();
-					ColdValue arrVal = frame.pop();
-					if (arrVal instanceof ColdValue.ObjectRef ref) {
-						if (ref.heapId() < frame.heapWaterMark) {
-							frame.hasSideEffects = true;
+					boolean store = opcode >= Opcodes.IASTORE;
+					ColdValue value = store ? frame.pop() : null;
+					ColdValue index = frame.pop();
+					ColdValue reference = frame.pop();
+					if (nullFault(state, ctx, reference)) continue;
+					HeapObject.HeapArray array = reference instanceof ColdValue.ObjectRef ref &&
+							state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapArray a ? a : null;
+					IntDomain range = IntDomain.fromValue(index);
+					if (array == null || range.min() < 0 || range.max() >= array.length()) {
+						boolean invalid = range.max() < 0 || (array != null && (range.min() >= array.length() || array.length() == 0));
+						if (fault(state, ctx, "java/lang/ArrayIndexOutOfBoundsException", invalid)) continue;
+					}
+					if (store) {
+						if (opcode == Opcodes.AASTORE && !(value instanceof ColdValue.NullRef)) {
+							Boolean allowed = array == null ? null : assignable(value, Type.getType(array.elementType()).getInternalName());
+							if (!Boolean.TRUE.equals(allowed) &&
+									fault(state, ctx, "java/lang/ArrayStoreException", Boolean.FALSE.equals(allowed))) continue;
 						}
-						if (indexVal instanceof ColdValue.ConcreteInt idx
-								&& state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapArray arr
-								&& idx.value() >= 0 && idx.value() < arr.length()) {
-							Provenance p = provenanceAt(site, val.provenance(), indexVal.provenance());
-							arr.elements()[idx.value()] = val.withProvenance(p);
+						if (array == null || array.id() < frame.heapWaterMark) frame.hasSideEffects = true;
+						if (array == null) {
+							state.heap.invalidateMutableState();
+						} else {
+							Provenance p = provenanceAt(site, reference.provenance(), index.provenance(), value.provenance());
+							ColdValue stored = ColdValue.narrow(value, array.elementType()).withProvenance(p);
+							if (range.isConstant()) {
+								array.elements()[range.min()] = stored;
+							} else {
+								// A store through an unknown index invalidates every element it could alias.
+								int lo = Math.max(0, range.min());
+								int hi = Math.min(array.length() - 1, range.max());
+								state.heap.charge(hi - lo + 1);
+								for (int i = lo; i <= hi; i++) {
+									if (range.contains(i)) array.elements()[i] = ColdValue.join(array.elements()[i], stored);
+								}
+							}
 						}
 					} else {
-						frame.hasSideEffects = true;
+						Provenance p = provenanceAt(site, reference.provenance(), index.provenance());
+						ColdValue loaded;
+						if (array != null && range.isConstant()) {
+							ColdValue element = array.elements()[range.min()];
+							loaded = element.withProvenance(Provenance.merge(p, element.provenance()));
+						} else if (array != null) {
+							loaded = ColdValue.narrow(ColdValue.unknown(Type.getType(array.elementType()), p), array.elementType());
+						} else {
+							loaded = new ColdValue.UnknownValue(arrayLoadKind(opcode), null, p);
+							if (opcode == Opcodes.CALOAD) loaded = ColdValue.narrow(loaded, "C");
+							if (opcode == Opcodes.BALOAD) loaded = ColdValue.narrow(loaded, "B");
+							if (opcode == Opcodes.SALOAD) loaded = ColdValue.narrow(loaded, "S");
+						}
+						pushProduced(frame, ctx, site, loaded);
 					}
 					frame.pc++;
 				}
 				case Opcodes.GETSTATIC -> {
 					FieldInsnNode fi = (FieldInsnNode) insn;
+					if ("java/lang/Boolean".equals(fi.owner) && ("TRUE".equals(fi.name) || "FALSE".equals(fi.name))
+							&& "Ljava/lang/Boolean;".equals(fi.desc)) {
+						Provenance p = provenanceAt(site);
+						pushProduced(frame, ctx, site, state.heap.box(fi.owner, "Z",
+								new ColdValue.ConcreteInt("TRUE".equals(fi.name) ? 1 : 0, p), p));
+						frame.pc++;
+						continue;
+					}
+					if ("TYPE".equals(fi.name) && "Ljava/lang/Class;".equals(fi.desc)) {
+						Type primitive = switch (fi.owner) {
+							case "java/lang/Boolean" -> Type.BOOLEAN_TYPE;
+							case "java/lang/Byte" -> Type.BYTE_TYPE;
+							case "java/lang/Short" -> Type.SHORT_TYPE;
+							case "java/lang/Character" -> Type.CHAR_TYPE;
+							case "java/lang/Integer" -> Type.INT_TYPE;
+							case "java/lang/Long" -> Type.LONG_TYPE;
+							case "java/lang/Float" -> Type.FLOAT_TYPE;
+							case "java/lang/Double" -> Type.DOUBLE_TYPE;
+							case "java/lang/Void" -> Type.VOID_TYPE;
+							default -> null;
+						};
+						if (primitive != null) {
+							pushProduced(frame, ctx, site, new ColdValue.ObjectRef(state.heap.classToken(primitive).id(),
+									"java/lang/Class", provenanceAt(site)));
+							frame.pc++;
+							continue;
+						}
+					}
 					if ("java/nio/charset/StandardCharsets".equals(fi.owner)
 							&& "Ljava/nio/charset/Charset;".equals(fi.desc)) {
 						String charsetName = switch (fi.name) {
@@ -669,116 +657,139 @@ public final class ColdSpotVm {
 							continue;
 						}
 					}
-					if (maybeTriggerClinit(state, fi.owner)) {
-						continue;
+					ClassHierarchy.ResolvedField resolved = hierarchy.resolveField(fi.owner, fi.name, fi.desc);
+					String declaring = resolved == null ? fi.owner : resolved.owner().name;
+					FieldKey key = new FieldKey(declaring, fi.name, fi.desc);
+					if (resolved != null && (resolved.field().access & Opcodes.ACC_VOLATILE) != 0) {
+						frame.hasSideEffects = true;
+						ctx.externalEffects = true;
 					}
-					ColdValue val = state.heap.getStaticField(new FieldKey(fi.owner, fi.name, fi.desc));
+					if (!ctx.analysis && maybeTriggerClinit(state, ctx, declaring)) continue;
+					if (ctx.analysis && !state.heap.hasConstant(key)) possibleInitialization(state, frame, ctx, declaring);
+					ColdValue val;
+					if (state.heap.hasStaticField(key)) {
+						val = state.heap.getStaticField(key);
+					} else if (resolved != null && (resolved.field().access & Opcodes.ACC_FINAL) != 0
+							&& resolved.field().value != null) {
+						val = ColdValue.narrow(valueFromLdc(resolved.field().value, state.heap, site), fi.desc);
+					} else if (resolved != null && !ctx.analysis && state.heap.isInitialized(declaring)) {
+						val = ColdHeap.defaultValueForDesc(fi.desc);
+					} else {
+						// Unresolved external fields and mutable statics at an arbitrary entry have no known value.
+						val = ColdValue.narrow(ColdValue.unknown(Type.getType(fi.desc), Provenance.EMPTY), fi.desc);
+					}
+					if (ctx.analysis && !declaring.equals(frame.owner.name) && !state.heap.hasConstant(key))
+						frame.hasSideEffects = true;
 					ColdValue loaded = val.withProvenance(provenanceAt(site, val.provenance()));
 					pushProduced(frame, ctx, site, loaded);
 					frame.pc++;
 				}
 				case Opcodes.PUTSTATIC -> {
 					FieldInsnNode fi = (FieldInsnNode) insn;
-					if (maybeTriggerClinit(state, fi.owner)) {
-						continue;
-					}
+					ClassHierarchy.ResolvedField resolved = hierarchy.resolveField(fi.owner, fi.name, fi.desc);
+					String declaring = resolved == null ? fi.owner : resolved.owner().name;
+					if (!ctx.analysis && maybeTriggerClinit(state, ctx, declaring)) continue;
+					if (ctx.analysis) possibleInitialization(state, frame, ctx, declaring);
 					frame.hasSideEffects = true;
+					if (!"<clinit>".equals(frame.method.name) || !declaring.equals(frame.owner.name)) ctx.externalEffects = true;
 					ColdValue val = frame.pop();
-					state.heap.putStaticField(new FieldKey(fi.owner, fi.name, fi.desc),
+					state.heap.putStaticField(new FieldKey(declaring, fi.name, fi.desc),
 							val.withProvenance(provenanceAt(site, val.provenance())));
 					frame.pc++;
 				}
-				case Opcodes.GETFIELD -> {
+				case Opcodes.GETFIELD, Opcodes.PUTFIELD -> {
 					FieldInsnNode fi = (FieldInsnNode) insn;
+					ColdValue val = opcode == Opcodes.PUTFIELD ? frame.pop() : null;
 					ColdValue obj = frame.pop();
-					Provenance p = provenanceAt(site, obj.provenance());
-					if (obj instanceof ColdValue.ObjectRef ref
-							&& state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance inst) {
-						ColdValue val = inst.getField(fi.name, fi.desc);
-						pushProduced(frame, ctx, site, val.withProvenance(Provenance.merge(p, val.provenance())));
+					if (nullFault(state, ctx, obj)) continue;
+					ClassHierarchy.ResolvedField resolved = hierarchy.resolveField(fi.owner, fi.name, fi.desc);
+					String declaring = resolved == null ? fi.owner : resolved.owner().name;
+					HeapObject.HeapInstance instance = obj instanceof ColdValue.ObjectRef ref &&
+							state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance inst ? inst : null;
+					if (resolved == null || (resolved.field().access & Opcodes.ACC_VOLATILE) != 0) frame.hasSideEffects = true;
+					if (opcode == Opcodes.PUTFIELD) {
+						if (instance == null || instance.id() < frame.heapWaterMark) frame.hasSideEffects = true;
+						if (instance != null)
+							instance.putField(declaring, fi.name, fi.desc, val.withProvenance(provenanceAt(site, obj.provenance(), val.provenance())));
+						else
+							state.heap.invalidateMutableState();
 					} else {
-						Type t = Type.getType(fi.desc);
-						String knownType = t.getSort() == Type.OBJECT ? t.getInternalName() : null;
-						pushProduced(frame, ctx, site, new ColdValue.UnknownValue(ValueKind.fromAsmType(t), knownType, p));
-					}
-					frame.pc++;
-				}
-				case Opcodes.PUTFIELD -> {
-					FieldInsnNode fi = (FieldInsnNode) insn;
-					ColdValue val = frame.pop();
-					ColdValue obj = frame.pop();
-					if (obj instanceof ColdValue.ObjectRef ref) {
-						if (ref.heapId() < frame.heapWaterMark) {
-							frame.hasSideEffects = true;
+						Provenance p = provenanceAt(site, obj.provenance());
+						if (instance != null && resolved != null) {
+							ColdValue field = instance.getField(declaring, fi.name, fi.desc);
+							pushProduced(frame, ctx, site, field.withProvenance(Provenance.merge(p, field.provenance())));
+						} else {
+							pushProduced(frame, ctx, site, ColdValue.narrow(ColdValue.unknown(Type.getType(fi.desc), p), fi.desc));
 						}
-						if (state.heap.getObject(ref.heapId()) instanceof HeapObject.HeapInstance inst) {
-							inst.putField(fi.name, fi.desc, val.withProvenance(provenanceAt(site, val.provenance())));
-						}
-					} else {
-						frame.hasSideEffects = true;
 					}
 					frame.pc++;
 				}
 				case Opcodes.NEW -> {
 					TypeInsnNode ti = (TypeInsnNode) insn;
-					if (maybeTriggerClinit(state, ti.desc)) {
-						continue;
-					}
+					if (!ctx.analysis && maybeTriggerClinit(state, ctx, ti.desc)) continue;
+					if (ctx.analysis) possibleInitialization(state, frame, ctx, ti.desc);
 					HeapObject.HeapInstance inst = state.heap.newInstance(ti.desc);
 					pushProduced(frame, ctx, site, new ColdValue.ObjectRef(inst.id(), ti.desc, provenanceAt(site)));
 					frame.pc++;
 				}
-				case Opcodes.CHECKCAST -> {
-					// Keep the value on the stack with updated provenance.
-					ColdValue val = frame.pop();
-					pushProduced(frame, ctx, site, val.withProvenance(provenanceAt(site, val.provenance())));
-					frame.pc++;
-				}
-				case Opcodes.INSTANCEOF -> {
+				case Opcodes.CHECKCAST, Opcodes.INSTANCEOF -> {
 					TypeInsnNode ti = (TypeInsnNode) insn;
+					int origin = frame.peekOrigin();
 					ColdValue val = frame.pop();
 					Provenance p = provenanceAt(site, val.provenance());
-					ColdValue res;
-					if (val instanceof ColdValue.NullRef) {
-						res = new ColdValue.ConcreteInt(0, p);
-					} else if (val instanceof ColdValue.ObjectRef ref && ref.internalType().equals(ti.desc)) {
-						res = new ColdValue.ConcreteInt(1, p);
-					} else if (val instanceof ColdValue.UnknownValue u && u.nonNull() && ti.desc.equals(u.knownType())) {
-						res = new ColdValue.ConcreteInt(1, p);
+					Boolean matches = assignable(val, ti.desc);
+					if (opcode == Opcodes.CHECKCAST) {
+						if (!(val instanceof ColdValue.NullRef) && !Boolean.TRUE.equals(matches)
+								&& fault(state, ctx, "java/lang/ClassCastException", Boolean.FALSE.equals(matches))) continue;
+						ColdValue cast = val instanceof ColdValue.UnknownValue u && matches == null
+								? new ColdValue.UnknownValue(ValueKind.REFERENCE, ti.desc, u.nonNull(), p) : val.withProvenance(p);
+						pushProduced(frame, ctx, site, cast, origin);
 					} else {
-						res = new ColdValue.UnknownValue(ValueKind.INT, null, p);
+						if (val instanceof ColdValue.NullRef) matches = false;
+						if (Boolean.TRUE.equals(matches) && !ColdValue.isGuaranteedNonNull(val)) matches = null;
+						pushProduced(frame, ctx, site, matches == null
+								? ColdValue.ofIntDomain(IntDomain.of(0, 0, 0, 1), p)
+								: new ColdValue.ConcreteInt(matches ? 1 : 0, p));
 					}
-					pushProduced(frame, ctx, site, res);
 					frame.pc++;
 				}
 				case Opcodes.INVOKESTATIC, Opcodes.INVOKEVIRTUAL, Opcodes.INVOKESPECIAL, Opcodes.INVOKEINTERFACE -> {
 					MethodInsnNode mi = (MethodInsnNode) insn;
-					if (opcode == Opcodes.INVOKESTATIC && maybeTriggerClinit(state, mi.owner)) {
-						continue;
+					if (opcode == Opcodes.INVOKESTATIC) {
+						ClassHierarchy.ResolvedMethod target = hierarchy.resolveMethod(mi.owner, mi.name, mi.desc);
+						String declaring = target == null ? mi.owner : target.owner().name;
+						if (!ctx.analysis && maybeTriggerClinit(state, ctx, declaring)) continue;
+						if (ctx.analysis) possibleInitialization(state, frame, ctx, declaring);
 					}
 					handleInvoke(state, frame, mi, site, ctx);
 				}
 				case Opcodes.INVOKEDYNAMIC -> {
 					InvokeDynamicInsnNode indy = (InvokeDynamicInsnNode) insn;
 					Type[] argTypes = Type.getArgumentTypes(indy.desc);
+					ColdValue[] args = new ColdValue[argTypes.length];
 					Provenance[] deps = new Provenance[argTypes.length];
 					for (int i = argTypes.length - 1; i >= 0; i--) {
-						deps[i] = frame.pop().provenance();
+						args[i] = frame.pop();
+						deps[i] = args[i].provenance();
 					}
-					Type retType = Type.getReturnType(indy.desc);
-					if (retType.getSort() != Type.VOID) {
-						String knownType = retType.getSort() == Type.OBJECT ? retType.getInternalName() : null;
-						pushProduced(frame, ctx, site, new ColdValue.UnknownValue(ValueKind.fromAsmType(retType), knownType, provenanceAt(site, deps)));
+					Provenance p = provenanceAt(site, deps);
+					ColdValue result = DynamicLinkage.invoke(indy, argTypes, Arrays.asList(args), state.heap, p);
+					if (result == null) {
+						unknownCall(state, frame, ctx, site);
+						Type ret = Type.getReturnType(indy.desc);
+						if (ret.getSort() != Type.VOID) result = ColdValue.unknown(ret, p);
 					}
+					if (result != null) pushProduced(frame, ctx, site, result);
 					frame.pc++;
 				}
 				case Opcodes.IRETURN, Opcodes.LRETURN, Opcodes.FRETURN, Opcodes.DRETURN, Opcodes.ARETURN -> {
-					ColdValue ret = frame.pop();
+					ColdValue ret = ColdValue.narrow(frame.pop(), Type.getReturnType(frame.method.desc).getDescriptor());
 					ColdValue withSite = ret.withProvenance(provenanceAt(site, ret.provenance()));
 					boolean calleeHadSideEffects = frame.hasSideEffects;
 					state.callStack.pop();
 					if (state.callStack.isEmpty()) {
-						ctx.joinReturn(withSite);
+						ctx.externalEffects |= calleeHadSideEffects;
+						ctx.complete(state.heap, withSite);
 					} else {
 						Frame caller = state.callStack.peek();
 						InstructionSite callerSite = caller.currentSite();
@@ -795,7 +806,10 @@ public final class ColdSpotVm {
 					boolean wasImplicitClinit = state.implicitClinitFrames.remove(frame);
 					boolean calleeHadSideEffects = frame.hasSideEffects;
 					state.callStack.pop();
-					if (!state.callStack.isEmpty() && !wasImplicitClinit) {
+					if (state.callStack.isEmpty()) {
+						if (!frame.method.name.equals("<clinit>")) ctx.externalEffects |= calleeHadSideEffects;
+						ctx.complete(state.heap, null);
+					} else if (!wasImplicitClinit) {
 						Frame caller = state.callStack.peek();
 						if (calleeHadSideEffects) {
 							caller.hasSideEffects = true;
@@ -805,26 +819,45 @@ public final class ColdSpotVm {
 					}
 				}
 				case Opcodes.ATHROW -> {
-					ColdValue ex = frame.pop();
-					if (!dispatchException(frame, ex)) {
-						state.callStack.pop();
-						for (Frame remaining : state.callStack) {
-							remaining.hasSideEffects = true;
-							ctx.recordImpureCall(remaining.currentSite());
-						}
-						return;
+					ColdValue exception = frame.pop();
+					if (!nullFault(state, ctx, exception)) {
+						String exact = exception instanceof ColdValue.ObjectRef ref ? ref.internalType() : null;
+						dispatchException(state, ctx, exception, exact, true);
 					}
 				}
 				case Opcodes.MONITORENTER, Opcodes.MONITOREXIT -> {
-					frame.pop();
+					ColdValue obj = frame.pop();
+					frame.hasSideEffects = true;
+					ctx.externalEffects = true;
+					if (nullFault(state, ctx, obj)) continue;
+					if (obj instanceof ColdValue.ObjectRef ref) {
+						int count = state.monitors.getOrDefault(ref.heapId(), 0);
+						if (opcode == Opcodes.MONITOREXIT && count == 0 &&
+								fault(state, ctx, "java/lang/IllegalMonitorStateException", true)) continue;
+						state.monitors.put(ref.heapId(), count + (opcode == Opcodes.MONITORENTER ? 1 : -1));
+					} else if (opcode == Opcodes.MONITOREXIT) {
+						fault(state, ctx, "java/lang/IllegalMonitorStateException", false);
+					}
 					frame.pc++;
 				}
-				default -> {
-					// Unsupported opcode: terminate this path conservatively.
-					return;
-				}
+				default -> throw ExecutionLimit.INSTANCE;
 			}
 		}
+	}
+
+	// Distinct virtual allocations need not be distinct JVM references for factories, interned strings,
+	// cached wrappers, or values materialized from separately summarized arguments.
+	private static boolean mayAlias(ColdHeap heap, ColdValue.ObjectRef a, ColdValue.ObjectRef b) {
+		if (!a.internalType().equals(b.internalType())) return false;
+		if (heap.getObject(a.heapId()) instanceof HeapObject.HeapLambda) return true;
+		return switch (a.internalType()) {
+			case "java/lang/String" -> !(heap.getObject(a.heapId()) instanceof HeapObject.HeapString x &&
+					heap.getObject(b.heapId()) instanceof HeapObject.HeapString y && !x.value().equals(y.value()));
+			case "java/lang/Integer", "java/lang/Long", "java/lang/Boolean", "java/lang/Character", "java/lang/Byte",
+					"java/lang/Short", "java/lang/Float", "java/lang/Double", "java/nio/charset/Charset",
+					"java/util/Base64$Decoder", "java/lang/invoke/MethodHandle" -> true;
+			default -> false;
+		};
 	}
 
 	private void handleInvoke(
@@ -844,6 +877,24 @@ public final class ColdSpotVm {
 		}
 		ColdValue receiver = mi.getOpcode() == Opcodes.INVOKESTATIC ? null : frame.pop();
 
+		if (receiver instanceof ColdValue.ObjectRef ref) {
+			DynamicLinkage.DirectCall direct = DynamicLinkage.directCall(state.heap.getObject(ref.heapId()), mi, args);
+			if (direct != null) {
+				if (direct.method().getOpcode() == Opcodes.INVOKESTATIC) {
+					if (!ctx.analysis && maybeTriggerClinit(state, ctx, direct.method().owner)) {
+						// Replay the original instruction after class initialization.
+						frame.push(receiver);
+						args.forEach(frame::push);
+						return;
+					}
+					if (ctx.analysis) possibleInitialization(state, frame, ctx, direct.method().owner);
+				}
+				mi = direct.method();
+				receiver = direct.receiver();
+				args = direct.args();
+			}
+		}
+		if (receiver != null && nullFault(state, ctx, receiver)) return;
 		int depCount = args.size() + (receiver != null ? 1 : 0);
 		Provenance[] deps = new Provenance[depCount];
 		int d = 0;
@@ -856,11 +907,17 @@ public final class ColdSpotVm {
 		Provenance callProv = provenanceAt(site, deps);
 
 		Optional<JdkShims.ShimResult> shim = JdkShims.tryInvoke(
-				mi.owner, mi.name, mi.desc, receiver, args, state.heap, frame.heapWaterMark, site, callProv);
+				mi.owner, mi.name, mi.desc, receiver, args, state.heap, frame.heapWaterMark, hierarchy, callProv);
 		if (shim.isPresent()) {
+			if (shim.get().value() instanceof ColdValue.UnknownValue)
+				dispatchException(state, ctx, null, null, false);
 			if (shim.get().mutatedExternalHeap()) {
 				frame.hasSideEffects = true;
 				ctx.recordImpureCall(site);
+			}
+			if (shim.get().exceptionType() != null) {
+				fault(state, ctx, shim.get().exceptionType(), true);
+				return;
 			}
 			ColdValue ret = shim.get().value();
 			if (ret != null) {
@@ -872,21 +929,23 @@ public final class ColdSpotVm {
 
 		// Resolve target method in class hierarchy
 		String lookupOwner = mi.owner;
-		if (mi.getOpcode() == Opcodes.INVOKEVIRTUAL && receiver instanceof ColdValue.ObjectRef ref) {
+		boolean virtual = mi.getOpcode() == Opcodes.INVOKEVIRTUAL || mi.getOpcode() == Opcodes.INVOKEINTERFACE;
+		if (virtual && receiver instanceof ColdValue.ObjectRef ref) {
 			lookupOwner = ref.internalType();
 		}
-		ResolvedMethod resolved = resolveMethod(lookupOwner, mi.name, mi.desc);
-		if (resolved == null && !lookupOwner.equals(mi.owner)) {
-			resolved = resolveMethod(mi.owner, mi.name, mi.desc);
-		}
+		ClassHierarchy.ResolvedMethod resolved = hierarchy.resolveMethod(lookupOwner, mi.name, mi.desc);
+		// Unknown receivers may dispatch to an overriding implementation in another JAR.
+		if (resolved != null && virtual && !(receiver instanceof ColdValue.ObjectRef) &&
+				(resolved.method().access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL)) == 0 &&
+				(resolved.owner().access & Opcodes.ACC_FINAL) == 0) resolved = null;
 
-		if (resolved != null && resolved.method.instructions.size() > 0) {
+		if (resolved != null && resolved.method().instructions.size() > 0) {
 			List<ColdValue> calleeArgs = new ArrayList<>(args.size() + 1);
 			if (receiver != null) {
 				calleeArgs.add(receiver);
 			}
 			calleeArgs.addAll(args);
-			MethodKey targetKey = new MethodKey(resolved.owner.name, resolved.method.name, resolved.method.desc);
+			MethodKey targetKey = new MethodKey(resolved.owner().name, resolved.method().name, resolved.method().desc);
 			ctx.calledMethods.add(targetKey);
 			ctx.recordCallArgs(targetKey, ObservedCallArgs.fromCallSite(calleeArgs, state.heap));
 
@@ -895,51 +954,155 @@ public final class ColdSpotVm {
 				frame.hasSideEffects = true;
 				ctx.recordImpureCall(site);
 			} else {
-				Frame callee = createFrame(resolved.owner, resolved.method, calleeArgs, state.heap.currentAllocationMark());
+				Frame callee = createFrame(resolved.owner(), resolved.method(), calleeArgs, state.heap.currentAllocationMark());
 				state.callStack.push(callee);
 				return;
 			}
 		} else {
 			if (resolved != null) {
-				ctx.calledMethods.add(new MethodKey(resolved.owner.name, resolved.method.name, resolved.method.desc));
+				ctx.calledMethods.add(new MethodKey(resolved.owner().name, resolved.method().name, resolved.method().desc));
 			} else if (!mi.owner.startsWith("java/") && !mi.owner.startsWith("javax/")
 					&& !mi.owner.startsWith("sun/") && !mi.owner.startsWith("jdk/")) {
 				ctx.calledMethods.add(new MethodKey(mi.owner, mi.name, mi.desc));
 			}
-			// External or unresolvable call: conservatively treat as impure
-			frame.hasSideEffects = true;
-			ctx.recordImpureCall(site);
+			unknownCall(state, frame, ctx, site);
 		}
 
 		// External or unresolvable call: push UnknownValue of return type
 		Type retType = Type.getReturnType(mi.desc);
 		if (retType.getSort() != Type.VOID) {
-			String knownType = retType.getSort() == Type.OBJECT ? retType.getInternalName() : null;
-			pushProduced(frame, ctx, site, new ColdValue.UnknownValue(ValueKind.fromAsmType(retType), knownType, callProv));
+			pushProduced(frame, ctx, site, ColdValue.unknown(retType, callProv));
 		}
 		frame.pc++;
 	}
 
-	private boolean maybeTriggerClinit(@Nonnull VmState state, @Nonnull String owner) {
-		if (!config.autoRunClinit() || state.heap.isInitialized(owner)) {
-			return false;
+	private void unknownCall(VmState state, Frame frame, ExecContext ctx, InstructionSite site) {
+		frame.hasSideEffects = true;
+		ctx.recordImpureCall(site);
+		ctx.externalEffects = true;
+		state.heap.invalidateMutableState();
+		dispatchException(state, ctx, null, null, false);
+	}
+
+	/** Bounded, independent numeric summaries for the fixed-point interpreter. */
+	@Nullable
+	ColdValue numericSummary(String caller, MethodInsnNode call, List<ColdValue> args) {
+		if (call.owner.startsWith("java/")) {
+			var shim = JdkShims.tryInvoke(call.owner, call.name, call.desc, null, args, new ColdHeap(), 1, hierarchy, Provenance.EMPTY);
+			if (shim.isEmpty() || shim.get().mutatedExternalHeap() || shim.get().exceptionType() != null) return null;
+			return shim.get().value();
 		}
+		var target = hierarchy.resolveMethod(call.owner, call.name, call.desc);
+		if (target == null || mayInitialize(caller, target.owner().name)) return null;
+		MethodNode method = target.method();
+		if ((method.access & (Opcodes.ACC_STATIC | Opcodes.ACC_SYNCHRONIZED | Opcodes.ACC_NATIVE)) != Opcodes.ACC_STATIC ||
+				method.instructions.size() > 128 || !method.tryCatchBlocks.isEmpty()) return null;
+		// No reads from the caller's heap and no arbitrary interprocedural recursion in this fallback.
+		for (AbstractInsnNode insn : method.instructions) {
+			if (insn instanceof LdcInsnNode ldc && !(ldc.cst instanceof Number)) return null;
+			if (insn.getOpcode() >= Opcodes.GETSTATIC &&
+					!(insn instanceof MethodInsnNode mi && mi.getOpcode() == Opcodes.INVOKESTATIC && mi.owner.startsWith("java/lang/")))
+				return null;
+		}
+		ColdConfig limits = new ColdConfig(Math.min(config.maxSteps(), 256), Math.min(config.maxCallDepth(), 4),
+				Math.min(config.maxBranchVisits(), 16), false);
+		var result = new ColdSpotVm(resolver, limits, false).run(target.owner(), method, args, new ColdHeap(), true);
+		return result.truncatedByBudget() || result.externalEffects() || result.exceptionalExit() ? null : result.returnValue();
+	}
+
+	// At an arbitrary method entry an external class may or may not have been initialized.
+	// Include paths through an enclosing handler before drawing conclusions at a later join.
+	private void possibleInitialization(VmState state, Frame frame, ExecContext ctx, String owner) {
+		if (state.heap.isInitialized(owner) || !mayInitialize(frame.owner.name, owner)) return;
+		frame.hasSideEffects = true;
+		state.heap.invalidateMutableState();
+		dispatchException(state, ctx, null, null, false);
 		state.heap.markInitialized(owner);
-		ClassNode ownerNode = resolver.resolve(owner);
-		if (ownerNode == null) {
-			return false;
+	}
+
+	private boolean mayInitialize(String caller, String owner) {
+		if (owner.equals(caller) || owner.startsWith("java/")) return false;
+		ClassNode node = resolver.resolve(owner);
+		if (node == null) return true;
+		if ((node.superName != null && !"java/lang/Object".equals(node.superName)) || !node.interfaces.isEmpty()) return true;
+		MethodNode init = findMethod(node, "<clinit>", "()V");
+		if (init == null) return false;
+		// Initializers consisting only of literal assignments to their own fields have no external effects.
+		for (AbstractInsnNode insn : init.instructions) {
+			int op = insn.getOpcode();
+			if (op < 0 || op <= Opcodes.SIPUSH || op == Opcodes.RETURN) continue;
+			if (insn instanceof LdcInsnNode ldc && (ldc.cst instanceof Number || ldc.cst instanceof String)) continue;
+			if (op == Opcodes.PUTSTATIC && ((FieldInsnNode) insn).owner.equals(owner)) continue;
+			return true;
 		}
-		MethodNode clinit = findMethod(ownerNode, "<clinit>", "()V");
-		if (clinit == null || clinit.instructions.size() == 0) {
-			return false;
+		return false;
+	}
+
+	private static void prepareClass(ColdHeap heap, ClassNode owner) {
+		for (FieldNode field : owner.fields) {
+			if ((field.access & Opcodes.ACC_STATIC) == 0 || field.value == null) continue;
+			FieldKey key = new FieldKey(owner.name, field.name, field.desc);
+			if (heap.hasStaticField(key)) continue;
+			ColdValue value = switch (field.value) {
+				case Integer i -> new ColdValue.ConcreteInt(i, Provenance.EMPTY);
+				case Long l -> new ColdValue.ConcreteLong(l, Provenance.EMPTY);
+				case Float f -> new ColdValue.ConcreteFloat(f, Provenance.EMPTY);
+				case Double d -> new ColdValue.ConcreteDouble(d, Provenance.EMPTY);
+				case String s -> new ColdValue.ObjectRef(heap.internString(s).id(), "java/lang/String", Provenance.EMPTY);
+				default -> throw ExecutionLimit.INSTANCE;
+			};
+			heap.putStaticField(key, value);
 		}
-		if (state.callStack.size() >= config.maxCallDepth()) {
-			return false;
+	}
+
+	private boolean maybeTriggerClinit(VmState state, ExecContext ctx, String owner) {
+		if (!config.autoRunClinit()) return false;
+		if (state.heap.isErroneous(owner)) return fault(state, ctx, "java/lang/NoClassDefFoundError", true);
+		if (state.heap.isInitialized(owner)) return false;
+		int size = state.callStack.size();
+		ClassNode node = resolver.resolve(owner);
+		// Frames are pushed in reverse execution order: superclass, interfaces declaring defaults, then class.
+		while (node != null && !state.heap.isInitialized(node.name)) {
+			pushInitializer(state, node);
+			if ((node.access & Opcodes.ACC_INTERFACE) != 0) break;
+			if (!node.interfaces.isEmpty()) {
+				List<ClassNode> defaults = new ArrayList<>();
+				collectDefaultInterfaces(node, new HashSet<>(), defaults, 0);
+				for (int i = defaults.size() - 1; i >= 0; i--) {
+					ClassNode itf = defaults.get(i);
+					if (!state.heap.isInitialized(itf.name)) pushInitializer(state, itf);
+				}
+			}
+			node = node.superName == null ? null : resolver.resolve(node.superName);
 		}
-		Frame clinitFrame = createFrame(ownerNode, clinit, List.of(), state.heap.currentAllocationMark());
-		state.implicitClinitFrames.add(clinitFrame);
-		state.callStack.push(clinitFrame);
-		return true;
+		return state.callStack.size() != size;
+	}
+
+	private void pushInitializer(VmState state, ClassNode node) {
+		state.heap.markInitialized(node.name);
+		prepareClass(state.heap, node);
+		MethodNode init = findMethod(node, "<clinit>", "()V");
+		if (init == null || init.instructions.size() == 0) return;
+		if (state.callStack.size() >= config.maxCallDepth()) throw ExecutionLimit.INSTANCE;
+		Frame next = createFrame(node, init, List.of(), state.heap.currentAllocationMark());
+		state.implicitClinitFrames.add(next);
+		state.callStack.push(next);
+	}
+
+	private void collectDefaultInterfaces(ClassNode node, Set<String> seen, List<ClassNode> defaults, int depth) {
+		if (depth > 128 || seen.size() > 1024) throw ExecutionLimit.INSTANCE;
+		for (String name : node.interfaces) {
+			if (!seen.add(name)) continue;
+			ClassNode itf = resolver.resolve(name);
+			if (itf == null) continue;
+			collectDefaultInterfaces(itf, seen, defaults, depth + 1);
+			for (MethodNode method : itf.methods) {
+				if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE)) == 0) {
+					defaults.add(itf);
+					break;
+				}
+			}
+		}
 	}
 
 	private void handleUnaryConditionalJump(
@@ -1197,144 +1360,137 @@ public final class ColdSpotVm {
 		};
 	}
 
-	private void handleTableSwitch(
-			@Nonnull VmState state,
-			@Nonnull Frame frame,
-			@Nonnull InstructionSite site,
-			@Nonnull TableSwitchInsnNode ts,
-			@Nonnull ColdValue key,
-			@Nonnull ExecContext ctx,
-			@Nonnull ArrayDeque<VmState> worklist
-	) {
-		IntDomain d = IntDomain.fromValue(key);
-		Set<LabelNode> feasible = new LinkedHashSet<>();
-		for (int i = 0; i < ts.labels.size(); i++) {
-			if (d.contains(ts.min + i)) {
-				feasible.add(ts.labels.get(i));
-			}
-		}
-		if (d.min() < ts.min || d.max() > ts.max) {
-			feasible.add(ts.dflt);
-		}
-		if (feasible.isEmpty()) {
-			feasible.add(ts.dflt);
-		}
-		dispatchSwitchTargets(state, frame, site, feasible, ctx, worklist);
-	}
-
-	private void handleLookupSwitch(
-			@Nonnull VmState state,
-			@Nonnull Frame frame,
-			@Nonnull InstructionSite site,
-			@Nonnull LookupSwitchInsnNode ls,
-			@Nonnull ColdValue key,
-			@Nonnull ExecContext ctx,
-			@Nonnull ArrayDeque<VmState> worklist
-	) {
-		IntDomain d = IntDomain.fromValue(key);
-		Set<LabelNode> feasible = new LinkedHashSet<>();
-		Set<Integer> matchedKeys = new HashSet<>();
-		for (int i = 0; i < ls.keys.size(); i++) {
-			int k = ls.keys.get(i);
-			if (d.contains(k)) {
-				feasible.add(ls.labels.get(i));
-				matchedKeys.add(k);
-			}
-		}
-		boolean defaultPossible = true;
-		long span = (long) d.max() - d.min();
-		if (span >= 0 && span <= 256) {
-			defaultPossible = false;
-			for (int v = d.min(); v <= d.max(); v++) {
-				if (d.contains(v) && !matchedKeys.contains(v)) {
-					defaultPossible = true;
-					break;
-				}
-			}
-		}
-		if (defaultPossible || feasible.isEmpty()) {
-			feasible.add(ls.dflt);
-		}
-		dispatchSwitchTargets(state, frame, site, feasible, ctx, worklist);
-	}
-
-	private void dispatchSwitchTargets(
-			@Nonnull VmState state,
-			@Nonnull Frame frame,
-			@Nonnull InstructionSite site,
-			@Nonnull Set<LabelNode> targets,
-			@Nonnull ExecContext ctx,
-			@Nonnull ArrayDeque<VmState> worklist
-	) {
-		for (LabelNode target : targets) {
-			ctx.recordSwitchTarget(site, target);
-		}
+	private void dispatchSwitchTargets(VmState state, Frame frame, InstructionSite site, int origin,
+	                                   ColdValue key, Set<LabelNode> targets, ExecContext ctx) {
+		for (LabelNode target : targets) ctx.recordSwitchTarget(site, target);
 		if (targets.size() == 1) {
 			frame.pc = frame.indexOf(targets.iterator().next());
 			return;
 		}
-		int visits = ctx.branchVisits.merge(site, 1, Integer::sum);
-		if (visits > config.maxBranchVisits()) {
-			ctx.truncatedByBudget = true;
-			state.callStack.clear();
-			return;
+		if (ctx.branchVisits.merge(site, 1, Integer::sum) > config.maxBranchVisits() ||
+				ctx.worklist.size() + targets.size() - 1 > MAX_QUEUED_STATES) throw ExecutionLimit.INSTANCE;
+
+		// A label can have multiple keys and may also be the default. Join all of its incoming values.
+		Map<LabelNode, IntDomain> cases = new HashMap<>();
+		if (origin >= 0) {
+			AbstractInsnNode insn = frame.method.instructions.get(frame.pc);
+			IntDomain domain = IntDomain.fromValue(key);
+			if (insn instanceof TableSwitchInsnNode table) {
+				for (int i = 0; i < table.labels.size(); i++) {
+					int k = table.min + i;
+					if (domain.contains(k)) cases.merge(table.labels.get(i), IntDomain.constant(k), IntDomain::join);
+				}
+				cases.remove(table.dflt);
+			} else if (insn instanceof LookupSwitchInsnNode lookup) {
+				for (int i = 0; i < lookup.labels.size(); i++) {
+					int k = lookup.keys.get(i);
+					if (domain.contains(k)) cases.merge(lookup.labels.get(i), IntDomain.constant(k), IntDomain::join);
+				}
+				cases.remove(lookup.dflt);
+			}
 		}
-		boolean first = true;
+
+		int remaining = targets.size();
 		for (LabelNode target : targets) {
-			int targetPc = frame.indexOf(target);
-			if (first) {
-				frame.pc = targetPc;
-				first = false;
-			} else if (worklist.size() < MAX_QUEUED_STATES) {
-				VmState forked = state.copy();
-				forked.callStack.peek().pc = targetPc;
-				worklist.add(forked);
-			} else {
-				ctx.truncatedByBudget = true;
-			}
+			VmState branch = --remaining == 0 ? state : state.copy();
+			Frame successor = branch.callStack.peek();
+			IntDomain refined = cases.get(target);
+			if (refined != null) setLocal(successor, origin, ColdValue.ofIntDomain(refined, key.provenance()));
+			successor.pc = frame.indexOf(target);
+			if (branch != state) ctx.worklist.add(branch);
 		}
-	}
-
-	private boolean dispatchException(@Nonnull Frame frame, @Nonnull ColdValue ex) {
-		for (TryCatchBlockNode tcb : frame.method.tryCatchBlocks) {
-			int start = frame.indexOf(tcb.start);
-			int end = frame.indexOf(tcb.end);
-			if (frame.pc >= start && frame.pc < end) {
-				frame.stack.clear();
-				frame.push(ex);
-				frame.pc = frame.indexOf(tcb.handler);
-				return true;
-			}
-		}
-		return false;
 	}
 
 	@Nullable
-	private ResolvedMethod resolveMethod(@Nonnull String owner, @Nonnull String name, @Nonnull String desc) {
-		String current = owner;
-		int guard = 0;
-		while (current != null && guard++ < 32) {
-			ClassNode cn = resolver.resolve(current);
-			if (cn == null) {
-				return null;
-			}
-			MethodNode mn = findMethod(cn, name, desc);
-			if (mn != null) {
-				return new ResolvedMethod(cn, mn);
-			}
-			current = cn.superName;
-		}
+	private Boolean assignable(ColdValue value, String target) {
+		if (value instanceof ColdValue.ObjectRef ref) return hierarchy.isAssignable(ref.internalType(), target);
+		if (value instanceof ColdValue.UnknownValue unknown && unknown.knownType() != null &&
+				Boolean.TRUE.equals(hierarchy.isAssignable(unknown.knownType(), target))) return true;
 		return null;
 	}
 
-	@Nullable
-	private static MethodNode findMethod(@Nonnull ClassNode owner, @Nonnull String name, @Nonnull String desc) {
-		for (MethodNode mn : owner.methods) {
-			if (mn.name.equals(name) && mn.desc.equals(desc)) {
-				return mn;
-			}
+	private static ColdValue allocateArray(ColdHeap heap, String desc, int[] counts, int level, Provenance provenance) {
+		if (counts[level] < 0) return new ColdValue.UnknownValue(ValueKind.REFERENCE, desc, true, provenance);
+		String element = desc.substring(1);
+		HeapObject.HeapArray array = heap.newArray(element, counts[level]);
+		if (level + 1 < counts.length) {
+			for (int i = 0; i < array.length(); i++)
+				array.elements()[i] = allocateArray(heap, element, counts, level + 1, provenance);
 		}
-		return null;
+		return new ColdValue.ObjectRef(array.id(), desc, provenance);
+	}
+
+	private boolean nullFault(VmState state, ExecContext ctx, ColdValue reference) {
+		return !ColdValue.isGuaranteedNonNull(reference) &&
+				fault(state, ctx, "java/lang/NullPointerException", reference instanceof ColdValue.NullRef);
+	}
+
+	/** A definite fault replaces this path. A possible one only forks if a handler can catch it. */
+	private boolean fault(VmState state, ExecContext ctx, String type, boolean definite) {
+		dispatchException(state, ctx, null, type, definite);
+		return definite;
+	}
+
+	/**
+	 * Search protected ranges in table order at the throwing PC, then at each outstanding invoke PC.
+	 * Inexact catch matches keep both possibilities. An exceptional invocation may never be folded away.
+	 */
+	private void dispatchException(VmState state, ExecContext ctx, @Nullable ColdValue thrown,
+	                               @Nullable String exactType, boolean definite) {
+		Frame current = state.callStack.peek();
+		Provenance p = thrown == null ? provenanceAt(current.currentSite()) : thrown.provenance();
+		int depth = 0;
+		for (Frame frame : state.callStack) {
+			AbstractInsnNode insn = frame.method.instructions.get(frame.pc);
+			if (insn instanceof MethodInsnNode || insn instanceof InvokeDynamicInsnNode)
+				ctx.recordImpureCall(frame.currentSite());
+			for (TryCatchBlockNode tcb : frame.method.tryCatchBlocks) {
+				if (frame.pc < frame.indexOf(tcb.start) || frame.pc >= frame.indexOf(tcb.end)) continue;
+				Boolean matches = null;
+				if (tcb.type == null || tcb.type.equals("java/lang/Throwable")) matches = true;
+				else if (exactType != null) matches = hierarchy.isAssignable(exactType, tcb.type);
+				else if (thrown != null) matches = assignable(thrown, tcb.type);
+				if (Boolean.FALSE.equals(matches)) continue;
+
+				boolean reuse = definite && Boolean.TRUE.equals(matches);
+				if (!reuse && ctx.worklist.size() >= MAX_QUEUED_STATES) throw ExecutionLimit.INSTANCE;
+				VmState caught = reuse ? state : state.copy();
+				for (int i = 0; i < depth; i++) {
+					Frame exited = caught.callStack.pop();
+					if (caught.implicitClinitFrames.remove(exited)) caught.heap.markErroneous(exited.owner.name);
+					caught.callStack.peek().hasSideEffects |= exited.hasSideEffects;
+				}
+				Frame target = caught.callStack.peek();
+				target.clearStack();
+				ColdValue value = thrown;
+				if (value == null && exactType != null) {
+					HeapObject.HeapInstance exception = caught.heap.newInstance(exactType);
+					value = new ColdValue.ObjectRef(exception.id(), exactType, p);
+				} else if (!(value instanceof ColdValue.ObjectRef)) {
+					value = new ColdValue.UnknownValue(ValueKind.REFERENCE,
+							tcb.type == null ? "java/lang/Throwable" : tcb.type, true, p);
+				}
+				target.push(value);
+				target.pc = target.indexOf(tcb.handler);
+				if (!reuse) ctx.worklist.add(caught);
+				if (Boolean.TRUE.equals(matches)) return;
+			}
+
+			// Leaving the activation exceptionally is observable even if another path returns a constant.
+			frame.hasSideEffects = true;
+			if (state.implicitClinitFrames.contains(frame)) {
+				if (!definite || exactType == null) throw ExecutionLimit.INSTANCE;
+				Boolean error = hierarchy.isAssignable(exactType, "java/lang/Error");
+				if (error == null) throw ExecutionLimit.INSTANCE;
+				if (!error) {
+					thrown = null;
+					exactType = "java/lang/ExceptionInInitializerError";
+				}
+			}
+			depth++;
+		}
+		ctx.exceptionalExit = true;
+		if (definite) state.callStack.clear();
 	}
 
 	@Nonnull
@@ -1394,9 +1550,18 @@ public final class ColdSpotVm {
 	}
 
 	private static void setLocal(@Nonnull Frame frame, int index, @Nonnull ColdValue value) {
-		if (index >= 0 && index < frame.locals.length) {
-			frame.locals[index] = value;
+		int width = value.getSize();
+		if (index < 0 || index + width > frame.locals.length) throw ExecutionLimit.INSTANCE;
+		// Writing either half of an existing category-two local invalidates the old value.
+		if (index > 0 && frame.locals[index - 1] != null && frame.locals[index - 1].getSize() == 2) {
+			frame.locals[index - 1] = null;
+			frame.invalidateLocalOrigin(index - 1);
 		}
+		if (width == 2) {
+			frame.locals[index + 1] = null;
+			frame.invalidateLocalOrigin(index + 1);
+		}
+		frame.locals[index] = value;
 	}
 
 	@Nonnull
@@ -1415,14 +1580,16 @@ public final class ColdSpotVm {
 			return new ColdValue.ConcreteDouble(d, p);
 		}
 		if (cst instanceof String s) {
-			HeapObject.HeapString hs = heap.newString(s);
+			HeapObject.HeapString hs = heap.internString(s);
 			return new ColdValue.ObjectRef(hs.id(), "java/lang/String", p);
 		}
-		if (cst instanceof Type) {
-			return new ColdValue.UnknownValue(ValueKind.REFERENCE, "java/lang/Class", p);
+		if (cst instanceof Type type) {
+			if (type.getSort() == Type.METHOD)
+				return new ColdValue.ObjectRef(heap.methodType(type).id(), "java/lang/invoke/MethodType", p);
+			return new ColdValue.ObjectRef(heap.classToken(type).id(), "java/lang/Class", p);
 		}
-		if (cst instanceof Handle) {
-			return new ColdValue.UnknownValue(ValueKind.REFERENCE, "java/lang/invoke/MethodHandle", p);
+		if (cst instanceof Handle handle) {
+			return new ColdValue.ObjectRef(heap.newHandle(handle).id(), "java/lang/invoke/MethodHandle", p);
 		}
 		if (cst instanceof ConstantDynamic cd) {
 			Type t = Type.getType(cd.getDescriptor());
@@ -1430,333 +1597,6 @@ public final class ColdSpotVm {
 			return new ColdValue.UnknownValue(ValueKind.fromAsmType(t), knownType, p);
 		}
 		return new ColdValue.UnknownValue(ValueKind.REFERENCE, null, p);
-	}
-
-	@Nonnull
-	private ColdValue evalIntBinary(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, @Nonnull InstructionSite site) {
-		Provenance p = provenanceAt(site, a.provenance(), b.provenance());
-		IntDomain da = IntDomain.fromValue(a);
-		IntDomain db = IntDomain.fromValue(b);
-		if (da.isConstant() && db.isConstant()) {
-			int x = da.min();
-			int y = db.min();
-			return switch (opcode) {
-				case Opcodes.IADD -> new ColdValue.ConcreteInt(x + y, p);
-				case Opcodes.ISUB -> new ColdValue.ConcreteInt(x - y, p);
-				case Opcodes.IMUL -> new ColdValue.ConcreteInt(x * y, p);
-				case Opcodes.IDIV -> y == 0
-						? new ColdValue.UnknownValue(ValueKind.INT, null, p)
-						: new ColdValue.ConcreteInt(x / y, p);
-				case Opcodes.IREM -> y == 0
-						? new ColdValue.UnknownValue(ValueKind.INT, null, p)
-						: new ColdValue.ConcreteInt(x % y, p);
-				case Opcodes.ISHL -> new ColdValue.ConcreteInt(x << y, p);
-				case Opcodes.ISHR -> new ColdValue.ConcreteInt(x >> y, p);
-				case Opcodes.IUSHR -> new ColdValue.ConcreteInt(x >>> y, p);
-				case Opcodes.IAND -> new ColdValue.ConcreteInt(x & y, p);
-				case Opcodes.IOR -> new ColdValue.ConcreteInt(x | y, p);
-				case Opcodes.IXOR -> new ColdValue.ConcreteInt(x ^ y, p);
-				default -> new ColdValue.UnknownValue(ValueKind.INT, null, p);
-			};
-		}
-		IntDomain result = switch (opcode) {
-			case Opcodes.IADD -> da.add(db);
-			case Opcodes.ISUB -> da.sub(db);
-			case Opcodes.IMUL -> da.mul(db);
-			case Opcodes.IDIV -> da.div(db);
-			case Opcodes.IREM -> da.rem(db);
-			case Opcodes.ISHL -> da.shl(db);
-			case Opcodes.ISHR -> da.shr(db);
-			case Opcodes.IUSHR -> da.ushr(db);
-			case Opcodes.IAND -> da.and(db);
-			case Opcodes.IOR -> da.or(db);
-			case Opcodes.IXOR -> da.xor(db);
-			default -> IntDomain.TOP;
-		};
-		return ColdValue.ofIntDomain(result, p);
-	}
-
-	@Nonnull
-	private ColdValue evalLongBinary(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, @Nonnull InstructionSite site) {
-		Provenance p = provenanceAt(site, a.provenance(), b.provenance());
-		LongDomain da = LongDomain.fromValue(a);
-		if (opcode == Opcodes.LSHL || opcode == Opcodes.LSHR || opcode == Opcodes.LUSHR) {
-			IntDomain shift = IntDomain.fromValue(b);
-			if (da.isConstant() && shift.isConstant()) {
-				long x = da.min();
-				int y = shift.min();
-				return switch (opcode) {
-					case Opcodes.LSHL -> new ColdValue.ConcreteLong(x << y, p);
-					case Opcodes.LSHR -> new ColdValue.ConcreteLong(x >> y, p);
-					case Opcodes.LUSHR -> new ColdValue.ConcreteLong(x >>> y, p);
-					default -> new ColdValue.UnknownValue(ValueKind.LONG, null, p);
-				};
-			}
-			LongDomain res = switch (opcode) {
-				case Opcodes.LSHL -> da.shl(shift);
-				case Opcodes.LSHR -> da.shr(shift);
-				case Opcodes.LUSHR -> da.ushr(shift);
-				default -> LongDomain.TOP;
-			};
-			return ColdValue.ofLongDomain(res, p);
-		}
-		LongDomain db = LongDomain.fromValue(b);
-		if (da.isConstant() && db.isConstant()) {
-			long x = da.min();
-			long y = db.min();
-			return switch (opcode) {
-				case Opcodes.LADD -> new ColdValue.ConcreteLong(x + y, p);
-				case Opcodes.LSUB -> new ColdValue.ConcreteLong(x - y, p);
-				case Opcodes.LMUL -> new ColdValue.ConcreteLong(x * y, p);
-				case Opcodes.LDIV -> y == 0L
-						? new ColdValue.UnknownValue(ValueKind.LONG, null, p)
-						: new ColdValue.ConcreteLong(x / y, p);
-				case Opcodes.LREM -> y == 0L
-						? new ColdValue.UnknownValue(ValueKind.LONG, null, p)
-						: new ColdValue.ConcreteLong(x % y, p);
-				case Opcodes.LAND -> new ColdValue.ConcreteLong(x & y, p);
-				case Opcodes.LOR -> new ColdValue.ConcreteLong(x | y, p);
-				case Opcodes.LXOR -> new ColdValue.ConcreteLong(x ^ y, p);
-				default -> new ColdValue.UnknownValue(ValueKind.LONG, null, p);
-			};
-		}
-		LongDomain result = switch (opcode) {
-			case Opcodes.LADD -> da.add(db);
-			case Opcodes.LSUB -> da.sub(db);
-			case Opcodes.LMUL -> da.mul(db);
-			case Opcodes.LDIV -> da.div(db);
-			case Opcodes.LREM -> da.rem(db);
-			case Opcodes.LAND -> da.and(db);
-			case Opcodes.LOR -> da.or(db);
-			case Opcodes.LXOR -> da.xor(db);
-			default -> LongDomain.TOP;
-		};
-		return ColdValue.ofLongDomain(result, p);
-	}
-
-	@Nonnull
-	private ColdValue evalFloatBinary(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, @Nonnull InstructionSite site) {
-		Provenance p = provenanceAt(site, a.provenance(), b.provenance());
-		if (a instanceof ColdValue.ConcreteFloat fa && b instanceof ColdValue.ConcreteFloat fb) {
-			float x = fa.value();
-			float y = fb.value();
-			return switch (opcode) {
-				case Opcodes.FADD -> new ColdValue.ConcreteFloat(x + y, p);
-				case Opcodes.FSUB -> new ColdValue.ConcreteFloat(x - y, p);
-				case Opcodes.FMUL -> new ColdValue.ConcreteFloat(x * y, p);
-				case Opcodes.FDIV -> new ColdValue.ConcreteFloat(x / y, p);
-				case Opcodes.FREM -> new ColdValue.ConcreteFloat(x % y, p);
-				default -> new ColdValue.UnknownValue(ValueKind.FLOAT, null, p);
-			};
-		}
-		return new ColdValue.UnknownValue(ValueKind.FLOAT, null, p);
-	}
-
-	@Nonnull
-	private ColdValue evalDoubleBinary(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, @Nonnull InstructionSite site) {
-		Provenance p = provenanceAt(site, a.provenance(), b.provenance());
-		if (a instanceof ColdValue.ConcreteDouble da && b instanceof ColdValue.ConcreteDouble db) {
-			double x = da.value();
-			double y = db.value();
-			return switch (opcode) {
-				case Opcodes.DADD -> new ColdValue.ConcreteDouble(x + y, p);
-				case Opcodes.DSUB -> new ColdValue.ConcreteDouble(x - y, p);
-				case Opcodes.DMUL -> new ColdValue.ConcreteDouble(x * y, p);
-				case Opcodes.DDIV -> new ColdValue.ConcreteDouble(x / y, p);
-				case Opcodes.DREM -> new ColdValue.ConcreteDouble(x % y, p);
-				default -> new ColdValue.UnknownValue(ValueKind.DOUBLE, null, p);
-			};
-		}
-		return new ColdValue.UnknownValue(ValueKind.DOUBLE, null, p);
-	}
-
-	@Nonnull
-	private ColdValue evalConversion(int opcode, @Nonnull ColdValue a, @Nonnull InstructionSite site) {
-		Provenance p = provenanceAt(site, a.provenance());
-		return switch (opcode) {
-			case Opcodes.I2L -> ColdValue.ofLongDomain(IntDomain.fromValue(a).toLongDomain(), p);
-			case Opcodes.I2F -> a instanceof ColdValue.ConcreteInt i
-					? new ColdValue.ConcreteFloat(i.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.FLOAT, null, p);
-			case Opcodes.I2D -> a instanceof ColdValue.ConcreteInt i
-					? new ColdValue.ConcreteDouble(i.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.DOUBLE, null, p);
-			case Opcodes.L2I -> ColdValue.ofIntDomain(LongDomain.fromValue(a).toIntDomain(), p);
-			case Opcodes.L2F -> a instanceof ColdValue.ConcreteLong l
-					? new ColdValue.ConcreteFloat((float) l.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.FLOAT, null, p);
-			case Opcodes.L2D -> a instanceof ColdValue.ConcreteLong l
-					? new ColdValue.ConcreteDouble((double) l.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.DOUBLE, null, p);
-			case Opcodes.F2I -> a instanceof ColdValue.ConcreteFloat f
-					? new ColdValue.ConcreteInt((int) f.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.INT, null, p);
-			case Opcodes.F2L -> a instanceof ColdValue.ConcreteFloat f
-					? new ColdValue.ConcreteLong((long) f.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.LONG, null, p);
-			case Opcodes.F2D -> a instanceof ColdValue.ConcreteFloat f
-					? new ColdValue.ConcreteDouble(f.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.DOUBLE, null, p);
-			case Opcodes.D2I -> a instanceof ColdValue.ConcreteDouble d
-					? new ColdValue.ConcreteInt((int) d.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.INT, null, p);
-			case Opcodes.D2L -> a instanceof ColdValue.ConcreteDouble d
-					? new ColdValue.ConcreteLong((long) d.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.LONG, null, p);
-			case Opcodes.D2F -> a instanceof ColdValue.ConcreteDouble d
-					? new ColdValue.ConcreteFloat((float) d.value(), p)
-					: new ColdValue.UnknownValue(ValueKind.FLOAT, null, p);
-			case Opcodes.I2B -> ColdValue.ofIntDomain(IntDomain.fromValue(a).i2b(), p);
-			case Opcodes.I2C -> ColdValue.ofIntDomain(IntDomain.fromValue(a).i2c(), p);
-			case Opcodes.I2S -> ColdValue.ofIntDomain(IntDomain.fromValue(a).i2s(), p);
-			default -> new ColdValue.UnknownValue(ValueKind.INT, null, p);
-		};
-	}
-
-	@Nonnull
-	private ColdValue evalComparison(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b, @Nonnull InstructionSite site) {
-		Provenance p = provenanceAt(site, a.provenance(), b.provenance());
-		if (opcode == Opcodes.LCMP) {
-			LongDomain la = LongDomain.fromValue(a);
-			LongDomain lb = LongDomain.fromValue(b);
-			if (la.max() < lb.min()) {
-				return new ColdValue.ConcreteInt(-1, p);
-			}
-			if (la.min() > lb.max()) {
-				return new ColdValue.ConcreteInt(1, p);
-			}
-			if (la.isConstant() && lb.isConstant() && la.min() == lb.min()) {
-				return new ColdValue.ConcreteInt(0, p);
-			}
-			boolean bitsConflict = ((la.knownOnes() & lb.knownZeros()) | (la.knownZeros() & lb.knownOnes())) != 0L;
-			if (bitsConflict) {
-				// Result is either -1 or +1, both of which have LSB = 1 (non-zero)
-				return ColdValue.ofIntDomain(IntDomain.of(0, 1, -1, 1), p);
-			}
-			return new ColdValue.UnknownValue(ValueKind.INT, null, p);
-		}
-		if ((opcode == Opcodes.FCMPL || opcode == Opcodes.FCMPG)
-				&& a instanceof ColdValue.ConcreteFloat fa && b instanceof ColdValue.ConcreteFloat fb) {
-			float x = fa.value();
-			float y = fb.value();
-			int res = (Float.isNaN(x) || Float.isNaN(y))
-					? (opcode == Opcodes.FCMPG ? 1 : -1)
-					: Float.compare(x, y);
-			return new ColdValue.ConcreteInt(res, p);
-		}
-		if ((opcode == Opcodes.DCMPL || opcode == Opcodes.DCMPG)
-				&& a instanceof ColdValue.ConcreteDouble da && b instanceof ColdValue.ConcreteDouble db) {
-			double x = da.value();
-			double y = db.value();
-			int res = (Double.isNaN(x) || Double.isNaN(y))
-					? (opcode == Opcodes.DCMPG ? 1 : -1)
-					: Double.compare(x, y);
-			return new ColdValue.ConcreteInt(res, p);
-		}
-		return new ColdValue.UnknownValue(ValueKind.INT, null, p);
-	}
-
-	@Nullable
-	private static Boolean evalUnaryJump(int opcode, @Nonnull ColdValue a) {
-		if (opcode == Opcodes.IFNULL) {
-			if (a instanceof ColdValue.NullRef) return Boolean.TRUE;
-			if (a instanceof ColdValue.ObjectRef) return Boolean.FALSE;
-			if (a instanceof ColdValue.UnknownValue u && u.nonNull()) return Boolean.FALSE;
-			return null;
-		}
-		if (opcode == Opcodes.IFNONNULL) {
-			if (a instanceof ColdValue.NullRef) return Boolean.FALSE;
-			if (a instanceof ColdValue.ObjectRef) return Boolean.TRUE;
-			if (a instanceof ColdValue.UnknownValue u && u.nonNull()) return Boolean.TRUE;
-			return null;
-		}
-		IntDomain d = IntDomain.fromValue(a);
-		return switch (opcode) {
-			case Opcodes.IFEQ -> {
-				if (d.isConstant()) yield d.min() == 0;
-				if (d.knownOnes() != 0 || d.min() > 0 || d.max() < 0) yield Boolean.FALSE;
-				yield null;
-			}
-			case Opcodes.IFNE -> {
-				if (d.isConstant()) yield d.min() != 0;
-				if (d.knownOnes() != 0 || d.min() > 0 || d.max() < 0) yield Boolean.TRUE;
-				yield null;
-			}
-			case Opcodes.IFLT -> {
-				if (d.max() < 0) yield Boolean.TRUE;
-				if (d.min() >= 0) yield Boolean.FALSE;
-				yield null;
-			}
-			case Opcodes.IFGE -> {
-				if (d.min() >= 0) yield Boolean.TRUE;
-				if (d.max() < 0) yield Boolean.FALSE;
-				yield null;
-			}
-			case Opcodes.IFGT -> {
-				if (d.min() > 0) yield Boolean.TRUE;
-				if (d.max() <= 0) yield Boolean.FALSE;
-				yield null;
-			}
-			case Opcodes.IFLE -> {
-				if (d.max() <= 0) yield Boolean.TRUE;
-				if (d.min() > 0) yield Boolean.FALSE;
-				yield null;
-			}
-			default -> null;
-		};
-	}
-
-	@Nullable
-	private static Boolean evalBinaryJump(int opcode, @Nonnull ColdValue a, @Nonnull ColdValue b) {
-		if (opcode == Opcodes.IF_ACMPEQ || opcode == Opcodes.IF_ACMPNE) {
-			boolean eq = opcode == Opcodes.IF_ACMPEQ;
-			if (a instanceof ColdValue.NullRef && b instanceof ColdValue.NullRef) return eq;
-			boolean aNonNull = a instanceof ColdValue.ObjectRef || (a instanceof ColdValue.UnknownValue u && u.nonNull());
-			boolean bNonNull = b instanceof ColdValue.ObjectRef || (b instanceof ColdValue.UnknownValue u && u.nonNull());
-			if ((a instanceof ColdValue.NullRef && bNonNull) || (aNonNull && b instanceof ColdValue.NullRef)) {
-				return !eq;
-			}
-			if (a instanceof ColdValue.ObjectRef oa && b instanceof ColdValue.ObjectRef ob) {
-				return eq == (oa.heapId() == ob.heapId());
-			}
-			return null;
-		}
-		IntDomain da = IntDomain.fromValue(a);
-		IntDomain db = IntDomain.fromValue(b);
-		boolean bitsConflict = ((da.knownOnes() & db.knownZeros()) | (da.knownZeros() & db.knownOnes())) != 0;
-		return switch (opcode) {
-			case Opcodes.IF_ICMPEQ -> {
-				if (da.isConstant() && db.isConstant()) yield da.min() == db.min();
-				if (da.max() < db.min() || da.min() > db.max() || bitsConflict) yield Boolean.FALSE;
-				yield null;
-			}
-			case Opcodes.IF_ICMPNE -> {
-				if (da.isConstant() && db.isConstant()) yield da.min() != db.min();
-				if (da.max() < db.min() || da.min() > db.max() || bitsConflict) yield Boolean.TRUE;
-				yield null;
-			}
-			case Opcodes.IF_ICMPLT -> {
-				if (da.max() < db.min()) yield Boolean.TRUE;
-				if (da.min() >= db.max()) yield Boolean.FALSE;
-				yield null;
-			}
-			case Opcodes.IF_ICMPGE -> {
-				if (da.min() >= db.max()) yield Boolean.TRUE;
-				if (da.max() < db.min()) yield Boolean.FALSE;
-				yield null;
-			}
-			case Opcodes.IF_ICMPGT -> {
-				if (da.min() > db.max()) yield Boolean.TRUE;
-				if (da.max() <= db.min()) yield Boolean.FALSE;
-				yield null;
-			}
-			case Opcodes.IF_ICMPLE -> {
-				if (da.max() <= db.min()) yield Boolean.TRUE;
-				if (da.min() > db.max()) yield Boolean.FALSE;
-				yield null;
-			}
-			default -> null;
-		};
 	}
 
 	@Nonnull
@@ -1785,49 +1625,45 @@ public final class ColdSpotVm {
 		};
 	}
 
-	private record ResolvedMethod(@Nonnull ClassNode owner, @Nonnull MethodNode method) {
-	}
-
 	private static final class VmState {
 		final Deque<Frame> callStack;
 		final ColdHeap heap;
 		final Set<Frame> implicitClinitFrames;
 
-		VmState(@Nonnull Deque<Frame> callStack, @Nonnull ColdHeap heap, boolean unused) {
-			this.callStack = callStack;
+		final Map<Integer, Integer> monitors = new HashMap<>();
+
+		VmState(@Nonnull ColdHeap heap) {
+			this.callStack = new ArrayDeque<>();
 			this.heap = heap;
 			this.implicitClinitFrames = new LinkedHashSet<>();
 		}
 
-		private VmState(
-				@Nonnull Deque<Frame> callStack,
-				@Nonnull ColdHeap heap,
-				@Nonnull Set<Frame> implicitClinitFrames
-		) {
-			this.callStack = callStack;
-			this.heap = heap;
-			this.implicitClinitFrames = implicitClinitFrames;
-		}
-
 		@Nonnull
 		VmState copy() {
-			// ArrayDeque iterates top-to-bottom; rebuild preserving order.
-			List<Frame> originals = new ArrayList<>(callStack);
-			Deque<Frame> copiedStack = new ArrayDeque<>(originals.size());
-			Set<Frame> copiedClinit = new LinkedHashSet<>();
-			for (int i = originals.size() - 1; i >= 0; i--) {
-				Frame orig = originals.get(i);
-				Frame copy = orig.copy();
-				copiedStack.push(copy);
-				if (implicitClinitFrames.contains(orig)) {
-					copiedClinit.add(copy);
-				}
+			int slots = 0;
+			for (Frame frame : callStack) slots += frame.locals.length + 2 * frame.stack.size();
+			VmState fork = new VmState(heap.fork(slots));
+			for (Frame frame : callStack) {
+				Frame copied = frame.copy();
+				fork.callStack.addLast(copied);
+				if (implicitClinitFrames.contains(frame)) fork.implicitClinitFrames.add(copied);
 			}
-			return new VmState(copiedStack, heap.copy(), copiedClinit);
+			fork.monitors.putAll(monitors);
+			return fork;
 		}
 	}
 
 	private final class ExecContext {
+		final ArrayDeque<VmState> worklist = new ArrayDeque<>();
+		final boolean analysis;
+		ColdHeap completedHeap;
+		boolean exceptionalExit;
+		boolean externalEffects;
+
+		ExecContext(boolean analysis) {
+			this.analysis = analysis;
+		}
+
 		@Nullable
 		ColdValue returnValue;
 		@Nullable
@@ -1851,8 +1687,25 @@ public final class ColdSpotVm {
 			}
 		}
 
-		void joinReturn(@Nonnull ColdValue value) {
-			returnValue = returnValue == null ? value : ColdValue.join(returnValue, value);
+		void complete(ColdHeap heap, @Nullable ColdValue value) {
+			if (completedHeap == null) {
+				completedHeap = heap;
+				returnValue = value;
+				return;
+			}
+			if (returnValue != null && value != null) {
+				ColdValue joined = ColdValue.join(returnValue, value);
+				if (returnValue instanceof ColdValue.ObjectRef a && value instanceof ColdValue.ObjectRef b) {
+					if (completedHeap.getObject(a.heapId()) instanceof HeapObject.HeapString x &&
+							heap.getObject(b.heapId()) instanceof HeapObject.HeapString y && x.value().equals(y.value()))
+						joined = a.withProvenance(joined.provenance());
+					else
+						joined = new ColdValue.UnknownValue(ValueKind.REFERENCE,
+								a.internalType().equals(b.internalType()) ? a.internalType() : null, true, joined.provenance());
+				}
+				returnValue = joined;
+			}
+			completedHeap.joinStatics(heap);
 		}
 
 		void recordCallArgs(@Nonnull MethodKey key, @Nonnull ObservedCallArgs args) {
