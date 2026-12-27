@@ -880,11 +880,11 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	}
 
 	@Nullable
-	String constantLiteralForSelection(String source, int start, int end) {
+	JavaConstantExpressions.Replacement constantReplacementForSelection(String source, int start, int end) {
 		HoverSource snapshot = hoverSource;
 		if (snapshot == null || !source.equals(snapshot.unit().getInputSource()))
 			return null;
-		return JavaConstantExpressions.literalForSelection(snapshot.unit(), snapshot.resolver(), start, end);
+		return JavaConstantExpressions.replacementForSelection(snapshot.unit(), snapshot.resolver(), start, end);
 	}
 
 	/**

@@ -432,18 +432,18 @@ public final class SelectionActionToolbar implements EditorComponent {
 		String withoutLeadingWhitespace = raw.stripLeading();
 		String expression = withoutLeadingWhitespace.stripTrailing();
 		int start = selection.getStart() + raw.length() - withoutLeadingWhitespace.length();
-		int end = start + expression.length();
-		String literal = support.constantLiteralForSelection(area.getText(), start, end);
-		if (literal == null || literal.equals(expression))
+		var edit = support.constantReplacementForSelection(area.getText(), start, start + expression.length());
+		if (edit == null)
 			return false;
+		String literal = edit.literal();
 
 		if (area.isEditable()) {
 			// Preserve token boundaries when replacing a parenthesized expression after a minus.
-			String replacement = literal.startsWith("-") && start > 0 && area.getText(start - 1, start).equals("-")
+			String replacement = literal.startsWith("-") && edit.start() > 0 && area.getText(edit.start() - 1, edit.start()).equals("-")
 					? "(" + literal + ")" : literal;
 			addBtn("= " + literal, CarbonIcons.CALCULATOR, "sel-accent", () -> {
 				if (area.isEditable() && selection.equals(area.getSelection()) && raw.equals(area.getSelectedText()))
-					replaceSelection(area, new IndexRange(start, end), replacement, "folded expression → " + literal);
+					replaceSelection(area, new IndexRange(edit.start(), edit.end()), replacement, "folded expression → " + literal);
 			});
 		} else {
 			addBtn("= " + literal, CarbonIcons.COPY, "sel-accent", () -> {

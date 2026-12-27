@@ -1,6 +1,8 @@
 package software.coley.recaf.ui.control.richtext.source;
 
 import jakarta.annotation.Nullable;
+import software.coley.sourcesolver.model.ArrayAccessExpressionModel;
+import software.coley.sourcesolver.model.AssignmentExpressionModel;
 import software.coley.sourcesolver.model.BinaryExpressionModel;
 import software.coley.sourcesolver.model.CastExpressionModel;
 import software.coley.sourcesolver.model.CompilationUnitModel;
@@ -13,6 +15,7 @@ import software.coley.sourcesolver.model.NameExpressionModel;
 import software.coley.sourcesolver.model.ParenthesizedExpressionModel;
 import software.coley.sourcesolver.model.TypeModel;
 import software.coley.sourcesolver.model.UnaryExpressionModel;
+import software.coley.sourcesolver.model.VariableModel;
 import software.coley.sourcesolver.resolve.Resolver;
 import software.coley.sourcesolver.resolve.result.ClassResolution;
 import software.coley.sourcesolver.resolve.result.PackageResolution;
@@ -23,17 +26,47 @@ final class JavaConstantExpressions {
 	private JavaConstantExpressions() {}
 
 	@Nullable
-	static String literalForSelection(CompilationUnitModel unit, @Nullable Resolver resolver, int start, int end) {
-		if (start >= end || end - start > 4096)
+	static Replacement replacementForSelection(CompilationUnitModel unit, @Nullable Resolver resolver, int start, int end) {
+		String source = unit.getInputSource();
+		if (start < 0 || end > source.length() || start >= end || end - start > 4096)
 			return null;
+		int expressionEnd = end;
+		if (source.charAt(end - 1) == ';') {
+			expressionEnd--;
+			while (expressionEnd > start && Character.isWhitespace(source.charAt(expressionEnd - 1)))
+				expressionEnd--;
+		}
 		for (Model model = unit.getDeepestNonErroneousChildAtPosition(start); model != null; model = model.getParent()) {
 			var range = model.getRange();
-			if (range.begin() != start || range.end() != end || model instanceof LiteralExpressionModel)
+			if (range.begin() != start)
 				continue;
-			if (model.getParent() instanceof ExpressionStatementModel)
+			Model expression = model;
+			if (model instanceof VariableModel declaration) {
+				expression = declaration.getValue();
+				if (expression == null || expression.getRange().isUnknown() ||
+						(range.end() != end && expression.getRange().end() != expressionEnd) ||
+						declaration.getParent().getChildren().stream().anyMatch(sibling -> sibling != declaration &&
+								sibling instanceof VariableModel && sibling.getRange().begin() == start))
+					continue;
+			} else if (range.end() != expressionEnd) {
+				continue;
+			} else if (model instanceof AssignmentExpressionModel assignment) {
+				if (assignment.getOperator() != AssignmentExpressionModel.Operator.SET ||
+						!(assignment.getVariable() instanceof NameExpressionModel ||
+								assignment.getVariable() instanceof MemberSelectExpressionModel ||
+								assignment.getVariable() instanceof ArrayAccessExpressionModel))
+					return null;
+				expression = assignment.getExpression();
+			}
+			if (expression instanceof LiteralExpressionModel)
+				continue;
+			if (expression.getParent() instanceof ExpressionStatementModel)
+				return null;
+			var expressionRange = expression.getRange();
+			if (expressionRange.isUnknown() || expressionRange.begin() < start || expressionRange.end() > expressionEnd)
 				return null;
 			try {
-				return switch (evaluate(unit, resolver, model, 128)) {
+				String literal = switch (evaluate(unit, resolver, expression, 128)) {
 					case Long value -> value + "L";
 					case Float value -> Float.isFinite(value) ? value + "F" : null;
 					case Double value -> Double.isFinite(value) ? value.toString() : null;
@@ -43,6 +76,9 @@ final class JavaConstantExpressions {
 					case Integer value -> value.toString();
 					case null, default -> null;
 				};
+				if (literal == null || literal.equals(expression.getSource(unit)))
+					return null;
+				return new Replacement(expressionRange.begin(), expressionRange.end(), literal);
 			} catch (ArithmeticException ignored) {
 				// Integer division or remainder by zero has no replacement.
 				return null;
@@ -50,6 +86,8 @@ final class JavaConstantExpressions {
 		}
 		return null;
 	}
+
+	record Replacement(int start, int end, String literal) {}
 
 	@Nullable
 	private static Object evaluate(CompilationUnitModel unit, @Nullable Resolver resolver, Model model, int depth) {

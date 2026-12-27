@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class JavaConstantExpressionsTest extends TestBase {
@@ -39,6 +40,51 @@ class JavaConstantExpressionsTest extends TestBase {
 	}
 
 	@Test
+	void selectingADeclarationReplacesOnlyItsInitializer() {
+		String expression = "(-155009962 ^ 690057111) + 73244475";
+		String prefix = "package demo; class ConstantFixture { void run() { int other = " + expression + "; ";
+		String suffix = " } }";
+		Workspace workspace = TestClassUtils.fromBundle(TestClassUtils.fromClasses(TestClassUtils.createClass("demo/ConstantFixture", null)));
+		try {
+			String declaration = "int var10000 = " + expression + ";";
+			String expected = prefix + "int var10000 = -465472772;" + suffix;
+			assertDeclarationEdit(workspace, prefix + declaration + suffix, prefix.length(), declaration.length(), expected);
+			assertDeclarationEdit(workspace, prefix + declaration + suffix, prefix.length(), declaration.length() - 1, expected);
+
+			String formatted = "final int var10000 =\n\t" + expression + " /* keep this */ ;";
+			assertDeclarationEdit(workspace, prefix + formatted + suffix, prefix.length(), formatted.length(),
+					prefix + "final int var10000 =\n\t-465472772 /* keep this */ ;" + suffix);
+
+			String multiple = "int a = 1 + 2, b = 3 + 4;";
+			assertNull(replacement(workspace, prefix + multiple + suffix, prefix.length(), prefix.length() + multiple.length()));
+		} finally {
+			workspace.close();
+		}
+	}
+
+	@Test
+	void foldsAssignmentSelectionsAndLeavesTrailingSemicolonsInPlace() {
+		String prefix = "package demo; class ConstantFixture { void run() { int value = 0; ";
+		String assignment = "value = -4 * 2  ;";
+		String source = prefix + assignment + " } }";
+		int end = prefix.length() + assignment.length();
+		Workspace workspace = TestClassUtils.fromBundle(TestClassUtils.fromClasses(TestClassUtils.createClass("demo/ConstantFixture", null)));
+		try {
+			int expressionStart = source.indexOf("-4");
+			for (int start : new int[]{prefix.length(), expressionStart}) {
+				var edit = replacement(workspace, source, start, end);
+				assertNotNull(edit);
+				assertEquals(new JavaConstantExpressions.Replacement(expressionStart, expressionStart + "-4 * 2".length(), "-8"), edit);
+				assertEquals(prefix + "value = -8  ; } }", source.substring(0, edit.start()) + edit.literal() + source.substring(edit.end()));
+			}
+			for (String invalid : List.of("000 = -4<num>2;", "000 = -4 * 2;", "-4 * 2;"))
+				assertNull(replacement(workspace, prefix + invalid + " } }", prefix.length(), prefix.length() + invalid.length()), invalid);
+		} finally {
+			workspace.close();
+		}
+	}
+
+	@Test
 	void refusesPartialSelectionsAndCallsWithUnverifiedReceivers() {
 		// The same-package Integer takes precedence over java.lang.Integer.
 		Workspace workspace = TestClassUtils.fromBundle(TestClassUtils.fromClasses(
@@ -57,10 +103,22 @@ class JavaConstantExpressionsTest extends TestBase {
 
 	private static String fold(Workspace workspace, String expression, String selected) {
 		String prefix = "package demo; class ConstantFixture { Object value = ";
-		AstService ast = recaf.get(AstService.class);
-		var unit = ast.parseJava(ast.newJavaParser(), prefix + expression + "; }");
-		var resolver = ast.newJavaResolver(workspace, workspace.findJvmClass("demo/ConstantFixture"), unit);
 		int start = prefix.length() + expression.indexOf(selected);
-		return JavaConstantExpressions.literalForSelection(unit, resolver, start, start + selected.length());
+		var edit = replacement(workspace, prefix + expression + "; }", start, start + selected.length());
+		return edit == null ? null : edit.literal();
+	}
+
+	private static void assertDeclarationEdit(Workspace workspace, String source, int start, int length, String expected) {
+		var edit = replacement(workspace, source, start, start + length);
+		assertNotNull(edit);
+		assertEquals("-465472772", edit.literal());
+		assertEquals(expected, source.substring(0, edit.start()) + edit.literal() + source.substring(edit.end()));
+	}
+
+	private static JavaConstantExpressions.Replacement replacement(Workspace workspace, String source, int start, int end) {
+		AstService ast = recaf.get(AstService.class);
+		var unit = ast.parseJava(ast.newJavaParser(), source);
+		var resolver = ast.newJavaResolver(workspace, workspace.findJvmClass("demo/ConstantFixture"), unit);
+		return JavaConstantExpressions.replacementForSelection(unit, resolver, start, end);
 	}
 }
