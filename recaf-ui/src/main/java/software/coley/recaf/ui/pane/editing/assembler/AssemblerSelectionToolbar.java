@@ -3,8 +3,11 @@ package software.coley.recaf.ui.pane.editing.assembler;
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import javafx.animation.PauseTransition;
+import javafx.application.Platform;
 import javafx.beans.value.ChangeListener;
+import javafx.event.EventHandler;
 import javafx.geometry.Bounds;
+import javafx.geometry.Rectangle2D;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.ContextMenu;
@@ -15,6 +18,8 @@ import javafx.scene.control.MenuItem;
 import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
+import javafx.scene.input.MouseButton;
+import javafx.scene.input.MouseEvent;
 import javafx.scene.input.ScrollEvent;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Region;
@@ -22,6 +27,7 @@ import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
 import javafx.scene.shape.Circle;
 import javafx.stage.Popup;
+import javafx.stage.Screen;
 import javafx.util.Duration;
 import org.fxmisc.richtext.CodeArea;
 import org.fxmisc.richtext.model.TwoDimensional;
@@ -36,7 +42,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -68,28 +73,66 @@ public final class AssemblerSelectionToolbar implements EditorComponent {
 	private final Popup popup = new Popup();
 	private final Popup analysisPopup = new Popup();
 	private final HBox bar = new HBox();
-	private final PauseTransition debounce = new PauseTransition(Duration.millis(150));
-	private final ChangeListener<IndexRange> selectionListener = (obs, oldSel, newSel) -> {
-		if (newSel == null || newSel.getLength() == 0)
-			hide();
-		else
-			debounce.playFromStart();
-	};
+	private final PauseTransition debounce = new PauseTransition(Duration.millis(120));
+	private final PauseTransition postReleaseDelay = new PauseTransition(Duration.millis(45));
 	private final Consumer<AssemblerEditingActions.TextEdit> applyEdit;
 	private Subscription subscription = Subscription.EMPTY;
 	private Editor editor;
 	private ContextMenu moreMenu;
+	private boolean mouseSelecting;
+	private double shownScrollX = Double.NaN;
+	private double shownScrollY = Double.NaN;
+	private final ChangeListener<IndexRange> selectionListener = (obs, oldSel, newSel) -> {
+		if (newSel == null || newSel.getLength() == 0) {
+			hide();
+		} else if (!mouseSelecting) {
+			debounce.playFromStart();
+		}
+	};
+	private final ChangeListener<Boolean> focusListener = (obs, oldFocused, focused) -> {
+		if (!Boolean.TRUE.equals(focused))
+			mouseSelecting = false;
+	};
+	private final EventHandler<ScrollEvent> scrollFilter = e -> {
+		if (popup.isShowing() && (Math.abs(e.getDeltaX()) > 0.5 || Math.abs(e.getDeltaY()) > 0.5))
+			hide();
+	};
+	private final EventHandler<KeyEvent> keyFilter = e -> {
+		if (e.getCode() == KeyCode.ESCAPE)
+			hide();
+	};
+	private final EventHandler<MouseEvent> mousePressFilter = e -> {
+		if (e.getButton() == MouseButton.PRIMARY) {
+			mouseSelecting = true;
+			debounce.stop();
+			postReleaseDelay.stop();
+			if (popup.isShowing())
+				hide();
+		}
+	};
+	private final EventHandler<MouseEvent> mouseReleaseFilter = e -> {
+		if (e.getButton() == MouseButton.PRIMARY) {
+			mouseSelecting = false;
+			Platform.runLater(() -> {
+				if (editor != null && !mouseSelecting && editor.getCodeArea().getSelection().getLength() > 0)
+					postReleaseDelay.playFromStart();
+			});
+		}
+	};
 
 	public AssemblerSelectionToolbar(@Nonnull Consumer<AssemblerEditingActions.TextEdit> applyEdit) {
 		this.applyEdit = applyEdit;
 		bar.getStyleClass().add("selection-toolbar");
 		popup.getContent().add(bar);
 		popup.setAutoHide(true);
+		popup.setAutoFix(false);
 		popup.setConsumeAutoHidingEvents(false);
 		popup.setHideOnEscape(true);
 		analysisPopup.setAutoHide(true);
+		analysisPopup.setAutoFix(false);
 		analysisPopup.setHideOnEscape(true);
 		debounce.setOnFinished(e -> showForSelection());
+		postReleaseDelay.setOnFinished(e -> Platform.runLater(this::showForSelection));
 	}
 
 	@Override
@@ -97,27 +140,40 @@ public final class AssemblerSelectionToolbar implements EditorComponent {
 		this.editor = editor;
 		CodeArea area = editor.getCodeArea();
 		area.selectionProperty().addListener(selectionListener);
+		area.focusedProperty().addListener(focusListener);
 		subscription = Subscription.multi(
-				area.viewportDirtyEvents().subscribe(e -> hide()),
+				area.viewportDirtyEvents().subscribe(e -> {
+					if (popup.isShowing() && hasScrolled(area))
+						hide();
+				}),
 				area.plainTextChanges().subscribe(e -> hide())
 		);
-		area.addEventFilter(ScrollEvent.ANY, e -> hide());
-		area.addEventFilter(KeyEvent.KEY_PRESSED, e -> {
-			if (e.getCode() == KeyCode.ESCAPE)
-				hide();
-		});
+		area.addEventFilter(ScrollEvent.SCROLL, scrollFilter);
+		area.addEventFilter(KeyEvent.KEY_PRESSED, keyFilter);
+		area.addEventFilter(MouseEvent.MOUSE_PRESSED, mousePressFilter);
+		area.addEventFilter(MouseEvent.MOUSE_RELEASED, mouseReleaseFilter);
 	}
 
 	@Override
 	public void uninstall(@Nonnull Editor editor) {
 		hide();
-		editor.getCodeArea().selectionProperty().removeListener(selectionListener);
+		CodeArea area = editor.getCodeArea();
+		area.selectionProperty().removeListener(selectionListener);
+		area.focusedProperty().removeListener(focusListener);
+		area.removeEventFilter(ScrollEvent.SCROLL, scrollFilter);
+		area.removeEventFilter(KeyEvent.KEY_PRESSED, keyFilter);
+		area.removeEventFilter(MouseEvent.MOUSE_PRESSED, mousePressFilter);
+		area.removeEventFilter(MouseEvent.MOUSE_RELEASED, mouseReleaseFilter);
 		subscription.unsubscribe();
+		mouseSelecting = false;
 		this.editor = null;
 	}
 
 	public void hide() {
 		debounce.stop();
+		postReleaseDelay.stop();
+		shownScrollX = Double.NaN;
+		shownScrollY = Double.NaN;
 		if (moreMenu != null) {
 			moreMenu.hide();
 			moreMenu = null;
@@ -126,19 +182,26 @@ public final class AssemblerSelectionToolbar implements EditorComponent {
 		popup.hide();
 	}
 
+	private boolean hasScrolled(@Nonnull CodeArea area) {
+		if (Double.isNaN(shownScrollX) || Double.isNaN(shownScrollY))
+			return false;
+		return Math.abs(area.getEstimatedScrollX() - shownScrollX) > 1.5
+				|| Math.abs(area.getEstimatedScrollY() - shownScrollY) > 1.5;
+	}
+
 	private void showForSelection() {
-		if (editor == null)
+		if (editor == null || mouseSelecting)
 			return;
 		CodeArea area = editor.getCodeArea();
 		IndexRange sel = area.getSelection();
-		if (sel.getLength() == 0 || area.getScene() == null || area.getScene().getWindow() == null) {
+		if (sel.getLength() == 0 || area.getScene() == null || area.getScene().getWindow() == null
+				|| !area.getScene().getWindow().isShowing()) {
 			hide();
 			return;
 		}
-		Optional<Bounds> optBounds = area.getSelectionBounds();
-		if (optBounds.isEmpty())
+		Bounds bounds = resolveSelectionBounds(area, sel);
+		if (bounds == null)
 			return;
-		Bounds bounds = optBounds.get();
 
 		int startPara = area.offsetToPosition(sel.getStart(), TwoDimensional.Bias.Forward).getMajor();
 		int endPara = area.offsetToPosition(sel.getEnd(), TwoDimensional.Bias.Backward).getMajor();
@@ -169,17 +232,56 @@ public final class AssemblerSelectionToolbar implements EditorComponent {
 		addSep();
 		addMoreButton(area, sel, startPara, endPara, bounds, analysis);
 
-		popup.show(area, bounds.getMinX(), bounds.getMinY() - 36);
+		shownScrollX = area.getEstimatedScrollX();
+		shownScrollY = area.getEstimatedScrollY();
+		popup.show(area, bounds.getMinX(), bounds.getMinY());
 		bar.applyCss();
 		bar.layout();
-		double w = bar.prefWidth(-1);
-		double h = bar.prefHeight(-1);
+		double w = Math.max(bar.prefWidth(-1), bar.getBoundsInLocal().getWidth());
+		double h = Math.max(bar.prefHeight(-1), bar.getBoundsInLocal().getHeight());
+		Rectangle2D screenBounds = activeVisualBounds(bounds);
 		double x = bounds.getMinX() + Math.max(0, (bounds.getWidth() - w) / 2.0);
+		x = Math.clamp(x, screenBounds.getMinX() + 8, Math.max(screenBounds.getMinX() + 8, screenBounds.getMaxX() - w - 8));
 		double y = bounds.getMinY() - h - 8;
-		if (y < 32)
-			y = bounds.getMaxY() + 8;
+		if (y < screenBounds.getMinY() + 6)
+			y = Math.min(bounds.getMaxY() + 8, screenBounds.getMaxY() - h - 8);
 		popup.setAnchorX(x);
 		popup.setAnchorY(y);
+	}
+
+	@Nullable
+	private static Bounds resolveSelectionBounds(@Nonnull CodeArea area, @Nonnull IndexRange sel) {
+		int len = area.getLength();
+		int start = Math.clamp(sel.getStart(), 0, len);
+		int end = Math.clamp(sel.getEnd(), start, len);
+		if (end > start) {
+			Bounds charBounds = area.getCharacterBoundsOnScreen(start, end).orElse(null);
+			if (isValidBounds(charBounds))
+				return charBounds;
+		}
+		Bounds selBounds = area.getSelectionBounds().orElse(null);
+		if (isValidBounds(selBounds))
+			return selBounds;
+		if (start < len) {
+			Bounds firstChar = area.getCharacterBoundsOnScreen(start, start + 1).orElse(null);
+			if (isValidBounds(firstChar))
+				return firstChar;
+		}
+		Bounds caretBounds = area.getCaretBounds().orElse(null);
+		return isValidBounds(caretBounds) ? caretBounds : null;
+	}
+
+	private static boolean isValidBounds(@Nullable Bounds b) {
+		return b != null && !b.isEmpty() && (b.getWidth() > 0 || b.getHeight() > 0)
+				&& Double.isFinite(b.getMinX()) && Double.isFinite(b.getMinY());
+	}
+
+	@Nonnull
+	private static Rectangle2D activeVisualBounds(@Nonnull Bounds anchor) {
+		var screens = Screen.getScreensForRectangle(anchor.getMinX(), anchor.getMinY(),
+				Math.max(1, anchor.getWidth()), Math.max(1, anchor.getHeight()));
+		Screen screen = screens.isEmpty() ? Screen.getPrimary() : screens.getFirst();
+		return screen.getVisualBounds();
 	}
 
 	private void addMoreButton(@Nonnull CodeArea area, @Nonnull IndexRange sel, int startPara, int endPara,

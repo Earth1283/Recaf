@@ -3,7 +3,10 @@ package software.coley.recaf.ui.control.richtext.source;
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import javafx.animation.PauseTransition;
+import javafx.application.Platform;
+import javafx.event.EventHandler;
 import javafx.geometry.Bounds;
+import javafx.geometry.Rectangle2D;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.ContextMenu;
@@ -12,7 +15,9 @@ import javafx.scene.control.IndexRange;
 import javafx.scene.control.Label;
 import javafx.scene.control.MenuItem;
 import javafx.scene.control.SeparatorMenuItem;
+import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
+import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
 import javafx.scene.input.ScrollEvent;
 import javafx.scene.layout.HBox;
@@ -20,6 +25,7 @@ import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.scene.shape.Circle;
 import javafx.stage.Popup;
+import javafx.stage.Screen;
 import javafx.util.Duration;
 import org.fxmisc.richtext.CodeArea;
 import org.kordamp.ikonli.carbonicons.CarbonIcons;
@@ -41,8 +47,6 @@ import software.coley.recaf.util.ClipboardUtil;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
-import java.util.Objects;
-import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -64,17 +68,54 @@ public final class SelectionActionToolbar implements EditorComponent {
 	private final Popup popup = new Popup();
 	private final PlugConstantsPopup plugPopup = new PlugConstantsPopup();
 	private final HBox bar = new HBox();
-	private final PauseTransition debounce = new PauseTransition(Duration.millis(140));
-	private final javafx.beans.value.ChangeListener<IndexRange> selectionListener = (obs, oldSel, newSel) -> {
-		if (newSel == null || newSel.getLength() == 0)
-			hide();
-		else
-			debounce.playFromStart();
-	};
+	private final PauseTransition debounce = new PauseTransition(Duration.millis(120));
+	private final PauseTransition postReleaseDelay = new PauseTransition(Duration.millis(45));
 	private Subscription subscription = Subscription.EMPTY;
 	private Editor editor;
 	private ContextMenu moreMenu;
 	private Consumer<String> onPatchListener;
+	private boolean mouseSelecting;
+	private double shownScrollX = Double.NaN;
+	private double shownScrollY = Double.NaN;
+	private final javafx.beans.value.ChangeListener<IndexRange> selectionListener = (obs, oldSel, newSel) -> {
+		if (newSel == null || newSel.getLength() == 0) {
+			hide();
+		} else if (!mouseSelecting) {
+			// Keyboard selection (Shift+Arrow, Cmd/Ctrl+A) or programmatic selection.
+			debounce.playFromStart();
+		}
+	};
+	private final javafx.beans.value.ChangeListener<Boolean> focusListener = (obs, oldFocused, focused) -> {
+		if (!Boolean.TRUE.equals(focused))
+			mouseSelecting = false;
+	};
+	private final EventHandler<ScrollEvent> scrollFilter = e -> {
+		if (popup.isShowing() && (Math.abs(e.getDeltaX()) > 0.5 || Math.abs(e.getDeltaY()) > 0.5))
+			hide();
+	};
+	private final EventHandler<KeyEvent> keyFilter = e -> {
+		if (e.getCode() == KeyCode.ESCAPE)
+			hide();
+	};
+	private final EventHandler<MouseEvent> mousePressFilter = e -> {
+		if (e.getButton() == MouseButton.PRIMARY) {
+			mouseSelecting = true;
+			debounce.stop();
+			postReleaseDelay.stop();
+			if (popup.isShowing())
+				hide();
+		}
+	};
+	private final EventHandler<MouseEvent> mouseReleaseFilter = e -> {
+		if (e.getButton() == MouseButton.PRIMARY) {
+			mouseSelecting = false;
+			// Run after RichTextFX & SelectedWordHighlighting finish handling MOUSE_RELEASED.
+			Platform.runLater(() -> {
+				if (editor != null && !mouseSelecting && editor.getCodeArea().getSelection().getLength() > 0)
+					postReleaseDelay.playFromStart();
+			});
+		}
+	};
 
 	public SelectionActionToolbar(@Nonnull JavaContextActionSupport support, @Nonnull Actions actions) {
 		this.support = support;
@@ -82,9 +123,11 @@ public final class SelectionActionToolbar implements EditorComponent {
 		bar.getStyleClass().add("selection-toolbar");
 		popup.getContent().add(bar);
 		popup.setAutoHide(true);
+		popup.setAutoFix(false);
 		popup.setConsumeAutoHidingEvents(false);
 		popup.setHideOnEscape(true);
 		debounce.setOnFinished(e -> showForCurrentSelection());
+		postReleaseDelay.setOnFinished(e -> Platform.runLater(this::showForCurrentSelection));
 	}
 
 	/**
@@ -100,33 +143,42 @@ public final class SelectionActionToolbar implements EditorComponent {
 		this.editor = editor;
 		CodeArea area = editor.getCodeArea();
 		area.selectionProperty().addListener(selectionListener);
+		area.focusedProperty().addListener(focusListener);
 		subscription = Subscription.multi(
-				area.viewportDirtyEvents().subscribe(e -> hide()),
+				area.viewportDirtyEvents().subscribe(e -> {
+					// RichTextFX fires viewportDirty during selection/style-span layout even when scroll did not move;
+					// only dismiss when the popup is already showing and the viewport actually scrolled.
+					if (popup.isShowing() && hasScrolled(area))
+						hide();
+				}),
 				area.plainTextChanges().subscribe(e -> hide())
 		);
-		area.addEventFilter(ScrollEvent.ANY, e -> hide());
-		area.addEventFilter(KeyEvent.KEY_PRESSED, e -> {
-			switch (e.getCode()) {
-				case ESCAPE -> hide();
-				default -> {}
-			}
-		});
-		area.addEventFilter(MouseEvent.MOUSE_PRESSED, e -> {
-			if (!popup.isShowing())
-				debounce.stop();
-		});
+		area.addEventFilter(ScrollEvent.SCROLL, scrollFilter);
+		area.addEventFilter(KeyEvent.KEY_PRESSED, keyFilter);
+		area.addEventFilter(MouseEvent.MOUSE_PRESSED, mousePressFilter);
+		area.addEventFilter(MouseEvent.MOUSE_RELEASED, mouseReleaseFilter);
 	}
 
 	@Override
 	public void uninstall(@Nonnull Editor editor) {
 		hide();
-		editor.getCodeArea().selectionProperty().removeListener(selectionListener);
+		CodeArea area = editor.getCodeArea();
+		area.selectionProperty().removeListener(selectionListener);
+		area.focusedProperty().removeListener(focusListener);
+		area.removeEventFilter(ScrollEvent.SCROLL, scrollFilter);
+		area.removeEventFilter(KeyEvent.KEY_PRESSED, keyFilter);
+		area.removeEventFilter(MouseEvent.MOUSE_PRESSED, mousePressFilter);
+		area.removeEventFilter(MouseEvent.MOUSE_RELEASED, mouseReleaseFilter);
 		subscription.unsubscribe();
+		mouseSelecting = false;
 		this.editor = null;
 	}
 
 	public void hide() {
 		debounce.stop();
+		postReleaseDelay.stop();
+		shownScrollX = Double.NaN;
+		shownScrollY = Double.NaN;
 		plugPopup.hide();
 		if (moreMenu != null) {
 			moreMenu.hide();
@@ -135,12 +187,20 @@ public final class SelectionActionToolbar implements EditorComponent {
 		popup.hide();
 	}
 
+	private boolean hasScrolled(@Nonnull CodeArea area) {
+		if (Double.isNaN(shownScrollX) || Double.isNaN(shownScrollY))
+			return false;
+		return Math.abs(area.getEstimatedScrollX() - shownScrollX) > 1.5
+				|| Math.abs(area.getEstimatedScrollY() - shownScrollY) > 1.5;
+	}
+
 	private void showForCurrentSelection() {
-		if (editor == null)
+		if (editor == null || mouseSelecting)
 			return;
 		CodeArea area = editor.getCodeArea();
 		IndexRange sel = area.getSelection();
-		if (sel.getLength() == 0 || area.getScene() == null || area.getScene().getWindow() == null) {
+		if (sel.getLength() == 0 || area.getScene() == null || area.getScene().getWindow() == null
+				|| !area.getScene().getWindow().isShowing()) {
 			hide();
 			return;
 		}
@@ -149,11 +209,8 @@ public final class SelectionActionToolbar implements EditorComponent {
 			hide();
 			return;
 		}
-		Optional<Bounds> optBounds = area.getSelectionBounds();
-		if (optBounds.isEmpty())
-			return;
-		Bounds bounds = optBounds.get();
-		if (bounds.getWidth() <= 0 && bounds.getHeight() <= 0)
+		Bounds bounds = resolveSelectionBounds(area, sel);
+		if (bounds == null)
 			return;
 
 		bar.getChildren().clear();
@@ -162,18 +219,63 @@ public final class SelectionActionToolbar implements EditorComponent {
 			return;
 		}
 
-		// Show above selection when space permits, otherwise neatly below.
-		popup.show(area, bounds.getMinX(), bounds.getMinY() - 36);
+		// Show above selection when space permits, clamped to the active display's visual bounds
+		// (handles macOS menu bar, Retina scaling, and secondary monitors with negative coordinates).
+		shownScrollX = area.getEstimatedScrollX();
+		shownScrollY = area.getEstimatedScrollY();
+		popup.show(area, bounds.getMinX(), bounds.getMinY());
 		bar.applyCss();
 		bar.layout();
-		double w = bar.prefWidth(-1);
-		double h = bar.prefHeight(-1);
+		double w = Math.max(bar.prefWidth(-1), bar.getBoundsInLocal().getWidth());
+		double h = Math.max(bar.prefHeight(-1), bar.getBoundsInLocal().getHeight());
+		Rectangle2D screenBounds = activeVisualBounds(bounds);
 		double x = bounds.getMinX() + Math.max(0, (bounds.getWidth() - w) / 2.0);
+		x = Math.clamp(x, screenBounds.getMinX() + 8, Math.max(screenBounds.getMinX() + 8, screenBounds.getMaxX() - w - 8));
 		double y = bounds.getMinY() - h - 8;
-		if (y < 32)
-			y = bounds.getMaxY() + 8;
+		if (y < screenBounds.getMinY() + 6)
+			y = Math.min(bounds.getMaxY() + 8, screenBounds.getMaxY() - h - 8);
 		popup.setAnchorX(x);
 		popup.setAnchorY(y);
+	}
+
+	/**
+	 * Resolves on-screen bounds for {@code sel} without relying solely on {@link CodeArea#getSelectionBounds()},
+	 * which can return empty/0-sized bounds immediately after style-span updates or across layout passes.
+	 */
+	@Nullable
+	static Bounds resolveSelectionBounds(@Nonnull CodeArea area, @Nonnull IndexRange sel) {
+		int len = area.getLength();
+		int start = Math.clamp(sel.getStart(), 0, len);
+		int end = Math.clamp(sel.getEnd(), start, len);
+		if (end > start) {
+			// Character range bounds compute directly from TextFlow geometry (same API used by VariableValueHover).
+			Bounds charBounds = area.getCharacterBoundsOnScreen(start, end).orElse(null);
+			if (isValidBounds(charBounds))
+				return charBounds;
+		}
+		Bounds selBounds = area.getSelectionBounds().orElse(null);
+		if (isValidBounds(selBounds))
+			return selBounds;
+		if (start < len) {
+			Bounds firstChar = area.getCharacterBoundsOnScreen(start, start + 1).orElse(null);
+			if (isValidBounds(firstChar))
+				return firstChar;
+		}
+		Bounds caretBounds = area.getCaretBounds().orElse(null);
+		return isValidBounds(caretBounds) ? caretBounds : null;
+	}
+
+	private static boolean isValidBounds(@Nullable Bounds b) {
+		return b != null && !b.isEmpty() && (b.getWidth() > 0 || b.getHeight() > 0)
+				&& Double.isFinite(b.getMinX()) && Double.isFinite(b.getMinY());
+	}
+
+	@Nonnull
+	static Rectangle2D activeVisualBounds(@Nonnull Bounds anchor) {
+		var screens = Screen.getScreensForRectangle(anchor.getMinX(), anchor.getMinY(),
+				Math.max(1, anchor.getWidth()), Math.max(1, anchor.getHeight()));
+		Screen screen = screens.isEmpty() ? Screen.getPrimary() : screens.getFirst();
+		return screen.getVisualBounds();
 	}
 
 	private boolean populateActions(@Nonnull CodeArea area, @Nonnull IndexRange sel, @Nonnull String raw) {
@@ -380,7 +482,7 @@ public final class SelectionActionToolbar implements EditorComponent {
 		addHeader(menu, "Analysis");
 		if (area.isEditable()) {
 			menu.getItems().add(item("Plug in constants…", CarbonIcons.CONNECT, () -> {
-				Bounds b = area.getSelectionBounds().orElse(null);
+				Bounds b = resolveSelectionBounds(area, sel);
 				if (b != null) {
 					String targetExpr = stripEdgePunct(area.getSelectedText());
 					if (targetExpr.isEmpty())
