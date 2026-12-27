@@ -12,7 +12,11 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.MethodNode;
 import software.coley.recaf.info.JvmClassInfo;
+import software.coley.recaf.info.builder.JvmClassInfoBuilder;
+import software.coley.recaf.services.compile.JavacArgumentsBuilder;
+import software.coley.recaf.services.compile.JavacCompiler;
 import software.coley.recaf.services.decompile.cfr.CfrDecompiler;
+import software.coley.recaf.services.decompile.procyon.ProcyonDecompiler;
 import software.coley.recaf.services.decompile.vineflower.VineflowerDecompiler;
 import software.coley.recaf.test.TestBase;
 import software.coley.recaf.test.TestClassUtils;
@@ -20,7 +24,9 @@ import software.coley.recaf.util.ReflectUtil;
 import software.coley.recaf.util.bytecode.TryCatchRepairUtil;
 import software.coley.recaf.workspace.model.Workspace;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -114,6 +120,68 @@ class DecompilerBytecodeRepairTest extends TestBase {
 		assertFalse(cfrRes.getText().contains("throw a("), () -> "Unexpected rethrow call in CFR output:\n" + cfrRes.getText());
 		assertTrue(cfrRes.getText().contains("? 1 : 2") || cfrRes.getText().contains("return 1"),
 				() -> "Expected simplified compute method in CFR output:\n" + cfrRes.getText());
+	}
+
+	@Test
+	void recompilesCheckedExceptionRethrowsWithoutChangingTheThrownObject() throws Exception {
+		String name = "demo/CheckedRethrow";
+		JavacCompiler javac = recaf.get(JavacCompiler.class);
+		JavacArgumentsBuilder arguments = new JavacArgumentsBuilder().withClassName(name).withClassSource("""
+				package demo;
+				import java.io.IOException;
+				public class CheckedRethrow {
+				    public static String run(IOException failure) throws IOException {
+				        try {
+				            raise(failure);
+				        } catch (Throwable caught) {
+				            throw caught;
+				        }
+				        return "before";
+				    }
+				    private static void raise(IOException failure) throws IOException {
+				        if (failure != null) throw failure;
+				    }
+				}
+				""");
+		var original = javac.compile(arguments.build(), null, null);
+		assertTrue(original.wasSuccess(), original.getDiagnostics()::toString);
+		ClassNode node = new ClassNode();
+		new ClassReader(original.getCompilations().get(name)).accept(node, 0);
+		node.methods.stream().filter(method -> method.name.equals("run")).findFirst().orElseThrow().exceptions.clear();
+		ClassWriter writer = new ClassWriter(0);
+		node.accept(writer);
+		JvmClassInfo info = new JvmClassInfoBuilder(writer.toByteArray()).build();
+
+		Workspace workspace = TestClassUtils.fromBundle(TestClassUtils.fromClasses(info));
+		try {
+			for (String engine : List.of(CfrDecompiler.NAME, VineflowerDecompiler.NAME, ProcyonDecompiler.NAME)) {
+				DecompileResult decompiled = decompilerManager.decompile(decompilerManager.getJvmDecompiler(engine), workspace, info)
+						.get(10, TimeUnit.SECONDS);
+				assertEquals(DecompileResult.ResultType.SUCCESS, decompiled.getType(), engine);
+				assertTrue(decompiled.getDiagnostics().isEmpty(), decompiled.getDiagnostics()::toString);
+				var edited = javac.compile(arguments.withDebugVariables(false)
+						.withClassSource(decompiled.getText().replace("\"before\"", "\"after\"")).build(), workspace, null);
+				assertTrue(edited.wasSuccess(), () -> engine + ": " + edited.getDiagnostics() + "\n" + decompiled.getText());
+				byte[] bytecode = edited.getCompilations().get(name);
+				Class<?> editedClass = new ClassLoader() {
+					Class<?> defineFixture() {
+						return defineClass(null, bytecode, 0, bytecode.length);
+					}
+				}.defineFixture();
+				var run = editedClass.getMethod("run", IOException.class);
+				assertEquals("after", run.invoke(null, (IOException) null), engine);
+				IOException failure = new IOException("test");
+				assertSame(failure, assertThrows(InvocationTargetException.class, () -> run.invoke(null, failure)).getCause(), engine);
+
+				JvmClassInfo saved = new JvmClassInfoBuilder(bytecode).build();
+				DecompileResult reopened = decompilerManager.decompile(decompilerManager.getJvmDecompiler(engine), workspace, saved)
+						.get(10, TimeUnit.SECONDS);
+				var resaved = javac.compile(arguments.withClassSource(reopened.getText()).build(), workspace, null);
+				assertTrue(resaved.wasSuccess(), () -> engine + ": " + resaved.getDiagnostics() + "\n" + reopened.getText());
+			}
+		} finally {
+			workspace.close();
+		}
 	}
 
 	@Test

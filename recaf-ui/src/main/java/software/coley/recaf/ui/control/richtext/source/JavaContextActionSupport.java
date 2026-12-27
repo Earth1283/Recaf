@@ -657,6 +657,10 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 					populateInlayHints();
 					populateCodeLens();
 					applySemanticHighlighting(resultingUnit, newResolver, text);
+					FxThreadUtil.run(() -> {
+						if (editor != null && unit == resultingUnit && text.equals(editor.getText()))
+							selectionToolbar.refreshAfterParse();
+					});
 
 					// Run queued selection task
 					if (queuedSelectionTask != null)
@@ -873,6 +877,14 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	@Nonnull
 	public SelectionActionToolbar getSelectionToolbar() {
 		return selectionToolbar;
+	}
+
+	@Nullable
+	String constantLiteralForSelection(String source, int start, int end) {
+		HoverSource snapshot = hoverSource;
+		if (snapshot == null || !source.equals(snapshot.unit().getInputSource()))
+			return null;
+		return JavaConstantExpressions.literalForSelection(snapshot.unit(), snapshot.resolver(), start, end);
 	}
 
 	/**

@@ -25,6 +25,7 @@ import software.coley.recaf.path.ClassPathNode;
 import software.coley.recaf.services.cell.CellConfigurationService;
 import software.coley.recaf.services.compile.CompileMap;
 import software.coley.recaf.services.compile.CompilerDiagnostic;
+import software.coley.recaf.services.compile.CompilerResult;
 import software.coley.recaf.services.compile.JavacArgumentsBuilder;
 import software.coley.recaf.services.compile.JavacCompiler;
 import software.coley.recaf.services.compile.JavacCompilerConfig;
@@ -72,7 +73,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -91,6 +91,7 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 	private final ModalPaneComponent overlayModal = new ModalPaneComponent();
 	private final JavacCompiler javac;
 	private final WorkspaceSaveService saveService;
+	private CompletableFuture<CompilerResult> pendingCompilation;
 
 	@Inject
 	public JvmDecompilerPane(@Nonnull DecompilerPaneConfig decompileConfig,
@@ -184,19 +185,33 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 		// Invoke compiler with data.
 		String infoName = info.getName();
 		String source = editor.getText();
+		JvmDecompiler sourceDecompiler = decompiler.getValue();
+		int sourceDecompilerHash = sourceDecompiler.getConfig().getHash();
 		var editPosition = editor.getCodeArea().getUndoManager().getCurrentPosition();
-		CompletableFuture.supplyAsync(() -> {
-			boolean debug = javacDebug.getValue();
-			JavacArgumentsBuilder builder = new JavacArgumentsBuilder()
-					.withVersionTarget(useConfiguredVersion(info))
-					.withDownsampleTarget(javacDownsampleTarget.getValue())
-					.withDebugVariables(debug)
-					.withDebugSourceName(debug)
-					.withDebugLineNumbers(debug)
-					.withClassSource(source)
-					.withClassName(infoName);
-			return javac.compile(builder.build(), workspace, null);
-		}, compilePool).completeOnTimeout(null, 2, TimeUnit.SECONDS).whenCompleteAsync((result, throwable) -> {
+		boolean debug = javacDebug.getValue();
+		var arguments = new JavacArgumentsBuilder()
+				.withVersionTarget(useConfiguredVersion(info))
+				.withDownsampleTarget(javacDownsampleTarget.getValue())
+				.withDebugVariables(debug)
+				.withDebugSourceName(debug)
+				.withDebugLineNumbers(debug)
+				.withClassSource(source)
+				.withClassName(infoName)
+				.build();
+		var previousCompilation = pendingCompilation;
+		var compilation = CompletableFuture.supplyAsync(() -> javac.compile(arguments, workspace, null), compilePool);
+		pendingCompilation = compilation;
+		if (previousCompilation != null)
+			previousCompilation.cancel(false);
+		compilation.whenCompleteAsync((result, throwable) -> {
+			if (pendingCompilation != compilation)
+				return;
+			pendingCompilation = null;
+			if (path == null || path.getValue() != info || bundle.get(infoName) != info) {
+				hidePatchRibbon();
+				return;
+			}
+
 			// Handle results.
 			//  - Success --> Update content in the containing bundle
 			//  - Failure --> Show error + diagnostics to user
@@ -291,27 +306,27 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 
 						// Update cached decompile property to current editor text.
 						// If the class is opened later, we can use the code we compiled with.
-						JvmDecompiler currentDecompiler = decompiler.getValue();
-						int configHash = currentDecompiler.getConfig().getHash();
-						CachedDecompileProperty.set(newInfo, currentDecompiler, new DecompileResult(source, configHash));
+						CachedDecompileProperty.set(newInfo, sourceDecompiler, new DecompileResult(source, sourceDecompilerHash));
 
 						updatedClasses.add(newInfo);
 					});
 
-					saveService.commit(workspace, bundle, updatedClasses, notInCompilation).whenComplete((v, t) -> {
-						if (t != null) {
+					ClassPathNode patchedPath = path;
+					saveService.commit(workspace, bundle, updatedClasses, notInCompilation).whenCompleteAsync((v, t) -> {
+						if (t != null)
 							logger.error("Failed to commit changes to workspace", t);
-							FxThreadUtil.run(() -> showPatchErrorRibbon("Patch commit failed: " + t.getMessage()));
-						} else {
-							FxThreadUtil.run(() -> {
-								if (editor.getCodeArea().getUndoManager().getCurrentPosition().equals(editPosition))
-									editor.getCodeArea().getUndoManager().mark();
-							});
-							ClassPathNode contextPath = contextActionSupport.getPath();
-							if (contextPath.getValue() != path.getValue())
-								super.onUpdatePath(path);
+						if (path != patchedPath || isDisabled())
+							return;
+						if (t != null) {
+							showPatchErrorRibbon("Patch commit failed: " + t.getMessage());
+							return;
 						}
-					});
+						if (editor.getCodeArea().getUndoManager().getCurrentPosition().equals(editPosition))
+							editor.getCodeArea().getUndoManager().mark();
+						ClassPathNode contextPath = contextActionSupport.getPath();
+						if (contextPath == null || contextPath.getValue() != patchedPath.getValue())
+							contextActionSupport.onUpdatePath(patchedPath);
+					}, FxThreadUtil.executor());
 
 				} finally {
 					updateLock.set(false);

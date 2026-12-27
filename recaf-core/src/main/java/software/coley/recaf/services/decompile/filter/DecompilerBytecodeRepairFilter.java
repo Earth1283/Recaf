@@ -51,8 +51,10 @@ public class DecompilerBytecodeRepairFilter implements JvmBytecodeFilter {
 			new ClassReader(bytecode).accept(node, 0);
 
 			boolean modified = false;
-			if (repairTryCatch)
+			if (repairTryCatch) {
+				modified = CheckedExceptionRethrow.preserve(workspace, node);
 				modified |= TryCatchRepairUtil.repairTryCatches(node);
+			}
 			if (repairDebugRanges)
 				modified |= TryCatchRepairUtil.repairLocalVariables(node);
 
