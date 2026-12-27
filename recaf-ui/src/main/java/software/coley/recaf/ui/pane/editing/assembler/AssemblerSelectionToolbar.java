@@ -27,6 +27,7 @@ import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
 import javafx.scene.shape.Circle;
 import javafx.stage.Popup;
+import javafx.stage.PopupWindow;
 import javafx.stage.Screen;
 import javafx.util.Duration;
 import org.fxmisc.richtext.CodeArea;
@@ -126,10 +127,12 @@ public final class AssemblerSelectionToolbar implements EditorComponent {
 		popup.getContent().add(bar);
 		popup.setAutoHide(true);
 		popup.setAutoFix(false);
+		popup.setAnchorLocation(PopupWindow.AnchorLocation.CONTENT_TOP_LEFT);
 		popup.setConsumeAutoHidingEvents(false);
 		popup.setHideOnEscape(true);
 		analysisPopup.setAutoHide(true);
 		analysisPopup.setAutoFix(false);
+		analysisPopup.setAnchorLocation(PopupWindow.AnchorLocation.CONTENT_TOP_LEFT);
 		analysisPopup.setHideOnEscape(true);
 		debounce.setOnFinished(e -> showForSelection());
 		postReleaseDelay.setOnFinished(e -> Platform.runLater(this::showForSelection));
@@ -237,14 +240,15 @@ public final class AssemblerSelectionToolbar implements EditorComponent {
 		popup.show(area, bounds.getMinX(), bounds.getMinY());
 		bar.applyCss();
 		bar.layout();
-		double w = Math.max(bar.prefWidth(-1), bar.getBoundsInLocal().getWidth());
-		double h = Math.max(bar.prefHeight(-1), bar.getBoundsInLocal().getHeight());
+		popup.sizeToScene();
+		double w = bar.getLayoutBounds().getWidth() > 0 ? bar.getLayoutBounds().getWidth() : bar.prefWidth(-1);
+		double h = bar.getLayoutBounds().getHeight() > 0 ? bar.getLayoutBounds().getHeight() : bar.prefHeight(-1);
 		Rectangle2D screenBounds = activeVisualBounds(bounds);
 		double x = bounds.getMinX() + Math.max(0, (bounds.getWidth() - w) / 2.0);
 		x = Math.clamp(x, screenBounds.getMinX() + 8, Math.max(screenBounds.getMinX() + 8, screenBounds.getMaxX() - w - 8));
-		double y = bounds.getMinY() - h - 8;
+		double y = bounds.getMinY() - h - 6;
 		if (y < screenBounds.getMinY() + 6)
-			y = Math.min(bounds.getMaxY() + 8, screenBounds.getMaxY() - h - 8);
+			y = Math.min(bounds.getMaxY() + 6, screenBounds.getMaxY() - h - 6);
 		popup.setAnchorX(x);
 		popup.setAnchorY(y);
 	}

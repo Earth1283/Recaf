@@ -13,6 +13,7 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.stage.Popup;
+import javafx.stage.PopupWindow;
 import javafx.stage.Screen;
 import org.fxmisc.richtext.CodeArea;
 import software.coley.recaf.services.source.ResolverAdapter;
@@ -48,6 +49,7 @@ public final class PlugConstantsPopup {
 	public PlugConstantsPopup() {
 		popup.setAutoHide(true);
 		popup.setAutoFix(false);
+		popup.setAnchorLocation(PopupWindow.AnchorLocation.CONTENT_TOP_LEFT);
 		popup.setHideOnEscape(true);
 	}
 
@@ -151,19 +153,20 @@ public final class PlugConstantsPopup {
 
 		root.getChildren().addAll(list, preview, missingLabel, foot);
 		popup.getContent().setAll(root);
-		popup.show(area, bounds.getMinX(), bounds.getMaxY() + 8);
+		popup.show(area, bounds.getMinX(), bounds.getMaxY() + 6);
 		root.applyCss();
 		root.layout();
-		double w = Math.max(root.prefWidth(-1), root.getBoundsInLocal().getWidth());
-		double h = Math.max(root.prefHeight(-1), root.getBoundsInLocal().getHeight());
+		popup.sizeToScene();
+		double w = root.getLayoutBounds().getWidth() > 0 ? root.getLayoutBounds().getWidth() : root.prefWidth(-1);
+		double h = root.getLayoutBounds().getHeight() > 0 ? root.getLayoutBounds().getHeight() : root.prefHeight(-1);
 		var screens = Screen.getScreensForRectangle(bounds.getMinX(), bounds.getMinY(),
 				Math.max(1, bounds.getWidth()), Math.max(1, bounds.getHeight()));
 		Rectangle2D screenBounds = (screens.isEmpty() ? Screen.getPrimary() : screens.getFirst()).getVisualBounds();
 		double x = Math.clamp(bounds.getMinX(), screenBounds.getMinX() + 8,
 				Math.max(screenBounds.getMinX() + 8, screenBounds.getMaxX() - w - 8));
-		double y = bounds.getMaxY() + 8;
+		double y = bounds.getMaxY() + 6;
 		if (y + h > screenBounds.getMaxY() - 8)
-			y = Math.max(screenBounds.getMinY() + 8, bounds.getMinY() - h - 8);
+			y = Math.max(screenBounds.getMinY() + 8, bounds.getMinY() - h - 6);
 		popup.setAnchorX(x);
 		popup.setAnchorY(y);
 	}
