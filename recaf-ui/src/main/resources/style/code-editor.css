@@ -97,23 +97,259 @@ Thus, lines [2-4] will be matched lines, and 1, 5+ will be unmatched.
 
 /*
 ===================================== Inlay hints ====================================
+Restrained IntelliJ monochrome ghost style — brightens softly on hovered/active line.
 */
 .code-area .inlay-hint {
     -fx-font-family: 'JetBrains Mono';
-    -fx-font-size: 10.5px;
+    -fx-font-size: 10px;
     -fx-padding: 0 5 0 5;
+    -fx-background-radius: 3.5px;
+    -fx-border-radius: 3.5px;
+    -fx-border-width: 1px;
+    -fx-border-color: rgba(255, 255, 255, 0.04);
+    -fx-background-color: rgba(255, 255, 255, 0.035);
+    -fx-text-fill: #6e7481;
+    -fx-opacity: 0.76;
+}
+.code-area .paragraph-box:hover .inlay-hint,
+.code-area .paragraph-box:has-caret .inlay-hint {
+    -fx-text-fill: #9aa1ad;
+    -fx-background-color: rgba(255, 255, 255, 0.065);
+    -fx-border-color: rgba(255, 255, 255, 0.08);
+    -fx-opacity: 0.96;
+}
+.code-area .inlay-hint-mode-hover {
+    -fx-opacity: 0.0;
+}
+.code-area .paragraph-box:hover .inlay-hint-mode-hover,
+.code-area .paragraph-box:has-caret .inlay-hint-mode-hover {
+    -fx-opacity: 0.96;
+}
+
+/*
+========================== Floating selection toolbar ==========================
+*/
+.selection-toolbar {
+    -fx-background-color: #2b2d34;
+    -fx-border-color: rgba(255, 255, 255, 0.12);
+    -fx-border-width: 1px;
+    -fx-border-radius: 8px;
+    -fx-background-radius: 8px;
+    -fx-padding: 3px;
+    -fx-spacing: 2px;
+    -fx-alignment: center-left;
+    -fx-effect: dropshadow(gaussian, rgba(5, 7, 11, 0.55), 18, 0.12, 0, 6);
+}
+.selection-toolbar .sel-summary {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 10px;
+    -fx-text-fill: #e5b567;
+    -fx-background-color: rgba(229, 181, 103, 0.14);
     -fx-background-radius: 4px;
-    -fx-background-color: rgba(128, 128, 128, 0.16);
+    -fx-padding: 2px 6px;
+}
+.selection-toolbar .sel-sep {
+    -fx-background-color: rgba(255, 255, 255, 0.11);
+    -fx-pref-width: 1px;
+    -fx-min-width: 1px;
+    -fx-max-width: 1px;
+    -fx-pref-height: 14px;
+    -fx-max-height: 14px;
+}
+.selection-toolbar .sel-btn {
+    -fx-background-color: transparent;
+    -fx-background-radius: 5px;
+    -fx-border-width: 0;
+    -fx-padding: 2.5px 7px;
+    -fx-font-size: 11px;
+    -fx-text-fill: #dfe1e5;
+    -fx-graphic-text-gap: 4px;
+    -fx-cursor: hand;
+}
+.selection-toolbar .sel-btn:hover {
+    -fx-background-color: rgba(255, 255, 255, 0.09);
+}
+.selection-toolbar .sel-btn.sel-accent { -fx-text-fill: #9fc0ff; }
+.selection-toolbar .sel-btn.sel-good { -fx-text-fill: #8edca7; }
+.selection-toolbar .sel-btn.sel-warn { -fx-text-fill: #f0cb8b; }
+.selection-toolbar .sel-btn.sel-danger { -fx-text-fill: #f2a2a8; }
+.selection-toolbar .sel-btn .ikonli-font-icon {
+    -fx-icon-size: 13px;
+    -fx-icon-color: #9ca0aa;
+}
+.selection-toolbar .sel-btn.sel-accent .ikonli-font-icon { -fx-icon-color: #82aaff; }
+.selection-toolbar .sel-btn.sel-good .ikonli-font-icon { -fx-icon-color: #6ec98c; }
+.selection-toolbar .sel-btn.sel-warn .ikonli-font-icon { -fx-icon-color: #e5b567; }
+.selection-toolbar .sel-btn.sel-danger .ikonli-font-icon { -fx-icon-color: #e06c75; }
+.selection-toolbar .sel-more {
+    -fx-padding: 2.5px 5px;
+}
+
+/*
+============================ Patching bytecode ribbon ============================
+*/
+.patch-ribbon {
+    -fx-padding: 4px 10px;
+    -fx-spacing: 8px;
+    -fx-alignment: center-left;
+    -fx-font-size: 11.5px;
+    -fx-border-width: 0 0 1px 0;
+    -fx-border-color: -color-border-subtle;
+    -fx-background-color: rgba(130, 170, 255, 0.10);
+}
+.patch-ribbon.patch-success {
+    -fx-background-color: rgba(110, 201, 140, 0.11);
+    -fx-border-color: rgba(110, 201, 140, 0.30);
+}
+.patch-ribbon.patch-error {
+    -fx-background-color: rgba(224, 108, 117, 0.12);
+    -fx-border-color: rgba(224, 108, 117, 0.32);
+}
+.patch-ribbon .progress-bar {
+    -fx-pref-width: 90px;
+    -fx-pref-height: 4px;
+    -fx-min-height: 4px;
+    -fx-max-height: 4px;
+}
+.patch-ribbon .patch-label {
+    -fx-text-fill: #dfe1e5;
+}
+.patch-ribbon.patch-success .patch-label { -fx-text-fill: #b7ecc8; }
+.patch-ribbon.patch-error .patch-label { -fx-text-fill: #f4b2b7; }
+.patch-ribbon .button {
+    -fx-font-size: 11px;
+    -fx-padding: 2px 8px;
+    -fx-background-radius: 5px;
+}
+
+/*
+======================== GitHub-style unified inline diff ========================
+*/
+.unified-diff-view,
+.unified-diff-view > .viewport {
+    -fx-background-color: -color-bg-default;
+}
+.unified-diff-row {
+    -fx-padding: 1px 10px 1px 0;
+    -fx-spacing: 0;
+    -fx-border-width: 0 0 0 2px;
+    -fx-border-color: transparent;
+}
+.unified-diff-add {
+    -fx-background-color: rgba(46, 160, 67, 0.14);
+    -fx-border-color: #3fb950;
+}
+.unified-diff-del {
+    -fx-background-color: rgba(248, 81, 73, 0.14);
+    -fx-border-color: #f85149;
+}
+.unified-diff-num {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 10.5px;
     -fx-text-fill: -color-fg-muted;
+    -fx-min-width: 34px;
+    -fx-alignment: center-right;
+    -fx-padding: 0 6px 0 4px;
 }
-.code-area .inlay-hint-parameter {
-    -fx-background-color: rgba(100, 149, 237, 0.14);
+.unified-diff-sign {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+    -fx-min-width: 16px;
+    -fx-alignment: center;
 }
-.code-area .inlay-hint-literal {
-    -fx-background-color: rgba(210, 168, 80, 0.16);
+.unified-diff-sign.sign-add { -fx-text-fill: #56d364; }
+.unified-diff-sign.sign-del { -fx-text-fill: #f85149; }
+.unified-diff-text {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 12px;
+    -fx-padding: 0 0 0 4px;
 }
-.code-area .inlay-hint-synthetic {
-    -fx-background-color: rgba(186, 120, 220, 0.16);
+.unified-diff-text .diff-ctx { -fx-fill: -color-base-3; }
+.unified-diff-text .diff-add-text { -fx-fill: #c6f6d5; }
+.unified-diff-text .diff-del-text { -fx-fill: #e8bcb9; }
+.unified-diff-text .diff-add-inline {
+    -fx-fill: #e6ffec;
+    -fx-font-weight: bold;
+}
+.unified-diff-text .diff-del-inline {
+    -fx-fill: #ffdcd9;
+    -fx-font-weight: bold;
+    -fx-strikethrough: true;
+}
+
+/*
+========================= Plug in constants & range popup =========================
+*/
+.plug-popup {
+    -fx-background-color: #2b2d34;
+    -fx-border-color: rgba(255, 255, 255, 0.12);
+    -fx-border-width: 1px;
+    -fx-border-radius: 9px;
+    -fx-background-radius: 9px;
+    -fx-padding: 9px 11px;
+    -fx-min-width: 280px;
+    -fx-effect: dropshadow(gaussian, rgba(5, 7, 11, 0.58), 20, 0.15, 0, 8);
+}
+.plug-title {
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #9ca0aa;
+}
+.plug-name {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 11px;
+    -fx-text-fill: #dfe1e5;
+}
+.plug-eq {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 11px;
+    -fx-text-fill: #707582;
+}
+.plug-input {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 11px;
+    -fx-padding: 2px 6px;
+    -fx-background-radius: 5px;
+    -fx-border-radius: 5px;
+}
+.plug-tag {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 10px;
+    -fx-text-fill: #707582;
+}
+.plug-tag-const { -fx-text-fill: #6ec98c; }
+.plug-tag-needed { -fx-text-fill: #e5b567; }
+.plug-preview {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 11px;
+    -fx-text-fill: #dfe1e5;
+    -fx-background-color: #191a1c;
+    -fx-border-color: #2f3137;
+    -fx-border-radius: 6px;
+    -fx-background-radius: 6px;
+    -fx-padding: 5px 8px;
+}
+.plug-missing {
+    -fx-font-size: 10.5px;
+    -fx-text-fill: #e5b567;
+}
+.plug-key {
+    -fx-font-size: 11px;
+    -fx-text-fill: #7c8290;
+    -fx-min-width: 96px;
+}
+.plug-val-text {
+    -fx-font-family: 'JetBrains Mono';
+    -fx-font-size: 11px;
+    -fx-text-fill: #dfe1e5;
+}
+.plug-apply {
+    -fx-background-color: #3563a8;
+    -fx-text-fill: white;
+    -fx-background-radius: 6px;
+    -fx-padding: 3px 10px;
+    -fx-font-size: 11px;
 }
 
 /*

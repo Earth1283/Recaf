@@ -116,6 +116,7 @@ public class AssemblerPane extends AbstractContentPane<PathNode<?>> implements U
 	private final ProblemTracking problemTracking = new ProblemTracking();
 	private final Editor editor = new Editor();
 	private final VariableValueHover textHover = new VariableValueHover(this::resolveHover);
+	private final AssemblerSelectionToolbar selectionToolbar;
 	private final AtomicBoolean updateLock = new AtomicBoolean();
 	private AssemblerPipeline<? extends ClassInfo, ? extends ClassResult<?>, ?> pipeline;
 	private AssemblerTabCompleter tabCompleter;
@@ -153,6 +154,7 @@ public class AssemblerPane extends AbstractContentPane<PathNode<?>> implements U
 		this.saveService = saveService;
 		this.actions = actions;
 		this.stackDepthFactory = new AssemblerStackDepthFactory(jvmConfig);
+		this.selectionToolbar = new AssemblerSelectionToolbar(edit -> applyEdit(edit));
 
 		assemblerToolTabs.setOwner(this);
 
@@ -183,6 +185,7 @@ public class AssemblerPane extends AbstractContentPane<PathNode<?>> implements U
 				editor.getText(), editor.getCodeArea().getSelection().getStart(), editor.getCodeArea().getSelection().getEnd())));
 		contextActionSupport.install(editor);
 		textHover.install(editor);
+		selectionToolbar.install(editor);
 		searchBar.install(editor);
 
 		// Context action should be passed along path updates
@@ -386,6 +389,7 @@ public class AssemblerPane extends AbstractContentPane<PathNode<?>> implements U
 		parsedSource = null;
 		stackDepthFactory.clear();
 		textHover.uninstall(editor);
+		selectionToolbar.uninstall(editor);
 		editor.setTabCompleter(null);
 		editor.close();
 	}

@@ -11,13 +11,21 @@ import software.coley.recaf.ui.control.richtext.linegraphics.LineContainer;
 import software.coley.recaf.ui.control.richtext.linegraphics.LineGraphicFactory;
 
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
- * Graphic factory that renders {@link InlayHint} pills at the end of source lines.
+ * Graphic factory that renders quiet {@link InlayHint} labels at the end of source lines.
  */
 public class InlayHintGraphicFactory extends AbstractTextBoundLineGraphicFactory {
+	private final BooleanSupplier hoverOnlySupplier;
+
 	public InlayHintGraphicFactory() {
+		this(() -> false);
+	}
+
+	public InlayHintGraphicFactory(@Nonnull BooleanSupplier hoverOnlySupplier) {
 		super(LineGraphicFactory.P_LINE_INLAY_HINTS);
+		this.hoverOnlySupplier = hoverOnlySupplier;
 	}
 
 	@Override
@@ -42,6 +50,7 @@ public class InlayHintGraphicFactory extends AbstractTextBoundLineGraphicFactory
 
 		int lineLength = editor.getCodeArea().getParagraph(paragraph).length();
 		double toEnd = editor.computeWidthUntilCharacter(paragraph, lineLength);
+		boolean hoverOnly = hoverOnlySupplier.getAsBoolean();
 
 		HBox box = new HBox(6);
 		box.setAlignment(Pos.CENTER_LEFT);
@@ -56,6 +65,8 @@ public class InlayHintGraphicFactory extends AbstractTextBoundLineGraphicFactory
 		for (InlayHint hint : hints) {
 			Label label = new Label(hint.text());
 			label.getStyleClass().addAll("inlay-hint", hint.kind().getStyleClass());
+			if (hoverOnly)
+				label.getStyleClass().add("inlay-hint-mode-hover");
 			box.getChildren().add(label);
 		}
 		pane.getChildren().add(box);

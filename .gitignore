@@ -30,5 +30,5 @@ temp/
 # IntelliJ
 lib/
 
-# Local macOS distributions
-/dist/macos/
+# distributions
+/dist/

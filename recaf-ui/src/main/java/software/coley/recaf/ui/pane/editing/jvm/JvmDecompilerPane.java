@@ -149,6 +149,11 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 	 * Compiles the current Java code in the {@link #editor} and updates the workspace
 	 * with the newly compiled {@link JvmClassInfo}.
 	 */
+	@Override
+	protected void onRequestSave() {
+		save();
+	}
+
 	private void save() {
 		if (path == null || decompileInProgress.getValue() || decompileOutputErrored.getValue() ||
 				!editor.getCodeArea().isEditable())
@@ -174,6 +179,7 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 
 		// Clear old errors emitted by compilation.
 		problemTracking.removeByPhase(ProblemPhase.BUILD);
+		showPatchingRibbon("Patching bytecode for " + info.getName() + "…");
 
 		// Invoke compiler with data.
 		String infoName = info.getName();
@@ -205,6 +211,7 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 				// Check if the target name still exists.
 				if (!compilations.containsKey(infoName)) {
 					logger.warn("Please only rename classes via mapping operations.");
+					showPatchErrorRibbon("Patch aborted: rename classes via mapping operations");
 					return;
 				}
 
@@ -262,6 +269,7 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 							notInExisting.stream().anyMatch(JvmDecompilerPane::isNotAnonymousInnerClass)) {
 						logger.warn("Please only rename inner classes via mapping operations.");
 						Animations.animateWarn(this, 1000);
+						showPatchErrorRibbon("Patch aborted: rename inner classes via mapping operations");
 						return;
 					}
 				} else {
@@ -271,6 +279,8 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 
 				// Compilation map has contents, update the workspace.
 				Animations.animateSuccess(this, 1000);
+				markBaselineSource(source);
+				showPatchSuccessRibbon("Patched bytecode cleanly for " + infoName);
 				updateLock.set(true);
 				List<JvmClassInfo> updatedClasses = new ArrayList<>(compilations.size());
 				try {
@@ -291,6 +301,7 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 					saveService.commit(workspace, bundle, updatedClasses, notInCompilation).whenComplete((v, t) -> {
 						if (t != null) {
 							logger.error("Failed to commit changes to workspace", t);
+							FxThreadUtil.run(() -> showPatchErrorRibbon("Patch commit failed: " + t.getMessage()));
 						} else {
 							FxThreadUtil.run(() -> {
 								if (editor.getCodeArea().getUndoManager().getCurrentPosition().equals(editPosition))
@@ -322,6 +333,10 @@ public class JvmDecompilerPane extends AbstractDecompilePane {
 					logger.error("Compilation encountered an error on class '{}'", infoName, throwable);
 				}
 				Animations.animateFailure(this, 1000);
+				String reason = result != null && !result.getDiagnostics().isEmpty()
+						? result.getDiagnostics().size() + " compiler error(s)"
+						: "compilation failed";
+				showPatchErrorRibbon("Patch failed: " + reason);
 			}
 
 			// Redraw paragraph graphics to update things like in-line problem graphics.

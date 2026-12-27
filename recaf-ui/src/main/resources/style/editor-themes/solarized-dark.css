@@ -44,3 +44,9 @@
 .root .code-area .tag-param { -fx-fill: #b58900; }
 .root .code-area .key { -fx-fill: #268bd2; }
 .root .code-area .section { -fx-fill: #cb4b16; }
+.root .code-area .java-type { -fx-fill: #b58900; }
+.root .code-area .java-method { -fx-fill: #268bd2; }
+.root .code-area .java-field { -fx-fill: #2aa198; }
+.root .code-area .java-const-field { -fx-fill: #d33682; -fx-font-style: italic; }
+.root .code-area .java-bool-null { -fx-fill: #859900; }
+.root .code-area .java-number { -fx-fill: #d33682; }

@@ -2,6 +2,7 @@ package software.coley.recaf.ui.control.richtext;
 
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
+import javafx.animation.PauseTransition;
 import javafx.css.PseudoClass;
 import javafx.event.EventHandler;
 import javafx.geometry.Bounds;
@@ -19,25 +20,40 @@ import software.coley.recaf.util.EscapeUtil;
 
 import java.time.Duration;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 
-/** Displays a value resolved at the character under the pointer. */
+/** Displays a value resolved at the character under the pointer after a deliberate hover pause. */
 public final class VariableValueHover implements EditorComponent {
+	private static final Duration DEFAULT_DELAY = Duration.ofMillis(850);
 	private static final PseudoClass DOCUMENTATION = PseudoClass.getPseudoClass("documentation");
 	private final IntFunction<Preview> resolver;
+	private final Supplier<Duration> delaySupplier;
 	private final Popup popup = new Popup();
 	private final Label declaration = new Label();
 	private final Label value = new Label();
 	private final VBox content = new VBox(4, declaration, value);
-	private final EventHandler<MouseOverTextEvent> showHandler = this::show;
+	private final PauseTransition restTimer = new PauseTransition();
+	private final EventHandler<MouseOverTextEvent> showHandler = this::scheduleShow;
 	private final EventHandler<MouseOverTextEvent> endHandler = event -> hide();
+	private final EventHandler<MouseEvent> moveHandler = event -> {
+		if (!popup.isShowing())
+			restTimer.stop();
+	};
 	private final EventHandler<MouseEvent> pressHandler = event -> hide();
 	private final EventHandler<ScrollEvent> scrollHandler = event -> hide();
 	private final EventHandler<KeyEvent> keyHandler = event -> hide();
 	private Subscription editorSubscription = Subscription.EMPTY;
 	private Duration previousDelay;
+	private CodeArea pendingArea;
+	private int pendingOffset = -1;
 
 	public VariableValueHover(@Nonnull IntFunction<Preview> resolver) {
+		this(resolver, () -> DEFAULT_DELAY);
+	}
+
+	public VariableValueHover(@Nonnull IntFunction<Preview> resolver, @Nonnull Supplier<Duration> delaySupplier) {
 		this.resolver = resolver;
+		this.delaySupplier = delaySupplier;
 		declaration.getStyleClass().add("variable-value-declaration");
 		value.getStyleClass().add("variable-value-content");
 		content.setMaxWidth(400);
@@ -49,15 +65,17 @@ public final class VariableValueHover implements EditorComponent {
 		popup.setAutoHide(true);
 		popup.setConsumeAutoHidingEvents(false);
 		popup.setHideOnEscape(true);
+		restTimer.setOnFinished(event -> showPending());
 	}
 
 	@Override
 	public void install(@Nonnull Editor editor) {
 		CodeArea area = editor.getCodeArea();
 		previousDelay = area.mouseOverTextDelayProperty().get();
-		area.mouseOverTextDelayProperty().set(Duration.ofMillis(450));
+		area.mouseOverTextDelayProperty().set(clampDelay(delaySupplier.get()));
 		area.addEventHandler(MouseOverTextEvent.MOUSE_OVER_TEXT_BEGIN, showHandler);
 		area.addEventHandler(MouseOverTextEvent.MOUSE_OVER_TEXT_END, endHandler);
+		area.addEventFilter(MouseEvent.MOUSE_MOVED, moveHandler);
 		area.addEventFilter(MouseEvent.MOUSE_PRESSED, pressHandler);
 		area.addEventFilter(ScrollEvent.ANY, scrollHandler);
 		area.addEventFilter(KeyEvent.KEY_PRESSED, keyHandler);
@@ -73,16 +91,38 @@ public final class VariableValueHover implements EditorComponent {
 		CodeArea area = editor.getCodeArea();
 		area.removeEventHandler(MouseOverTextEvent.MOUSE_OVER_TEXT_BEGIN, showHandler);
 		area.removeEventHandler(MouseOverTextEvent.MOUSE_OVER_TEXT_END, endHandler);
+		area.removeEventFilter(MouseEvent.MOUSE_MOVED, moveHandler);
 		area.removeEventFilter(MouseEvent.MOUSE_PRESSED, pressHandler);
 		area.removeEventFilter(ScrollEvent.ANY, scrollHandler);
 		area.removeEventFilter(KeyEvent.KEY_PRESSED, keyHandler);
 		area.mouseOverTextDelayProperty().set(previousDelay);
 	}
 
-	private void show(@Nonnull MouseOverTextEvent event) {
+	/** Updates the underlying mouse-over delay when the user changes hover delay in settings. */
+	public void syncDelay(@Nonnull Editor editor) {
+		editor.getCodeArea().mouseOverTextDelayProperty().set(clampDelay(delaySupplier.get()));
+	}
+
+	private void scheduleShow(@Nonnull MouseOverTextEvent event) {
 		CodeArea area = (CodeArea) event.getSource();
 		int offset = event.getCharacterIndex();
 		if (offset < 0 || offset >= area.getLength() || area.getScene() == null ||
+				!area.isHover() || area.getSelection().getLength() != 0)
+			return;
+		pendingArea = area;
+		pendingOffset = offset;
+		Duration configured = clampDelay(delaySupplier.get());
+		area.mouseOverTextDelayProperty().set(configured);
+		// Show immediately since RichTextFX already waited for mouseOverTextDelay without movement.
+		// Using restTimer only as a tiny guard ensures moving out right at expiry cancels cleanly.
+		restTimer.setDuration(javafx.util.Duration.millis(40));
+		restTimer.playFromStart();
+	}
+
+	private void showPending() {
+		CodeArea area = pendingArea;
+		int offset = pendingOffset;
+		if (area == null || offset < 0 || offset >= area.getLength() || area.getScene() == null ||
 				!area.isHover() || area.getSelection().getLength() != 0)
 			return;
 
@@ -95,13 +135,24 @@ public final class VariableValueHover implements EditorComponent {
 			return;
 
 		content.pseudoClassStateChanged(DOCUMENTATION, preview.documentation());
-		declaration.setText(preview.type() == null ? preview.name() : preview.name() + "  ·  " + preview.type());
+		declaration.setText(preview.type() == null ? preview.name() : preview.name() + "  /  " + preview.type());
 		value.setText(preview.value());
 		popup.show(area, bounds.getMinX(), bounds.getMaxY() + 5);
 	}
 
+	@Nonnull
+	private static Duration clampDelay(@Nullable Duration delay) {
+		if (delay == null || delay.isNegative())
+			return DEFAULT_DELAY;
+		long ms = Math.clamp(delay.toMillis(), 150L, 5000L);
+		return Duration.ofMillis(ms);
+	}
+
 	/** Dismisses the preview when the editor's context changes. */
 	public void hide() {
+		restTimer.stop();
+		pendingArea = null;
+		pendingOffset = -1;
 		popup.hide();
 	}
 

@@ -14,8 +14,11 @@ import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.MenuButton;
 import javafx.scene.control.MenuItem;
+import javafx.scene.control.ProgressBar;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.control.Tooltip;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
@@ -68,6 +71,8 @@ import software.coley.recaf.ui.control.richtext.highlight.SelectedWordHighlighti
 import software.coley.recaf.ui.control.richtext.problem.ProblemTracking;
 import software.coley.recaf.ui.control.richtext.search.SearchBar;
 import software.coley.recaf.ui.control.richtext.source.JavaContextActionSupport;
+import software.coley.recaf.ui.control.richtext.source.UnifiedDiffUtil;
+import software.coley.recaf.ui.control.richtext.source.UnifiedDiffView;
 import software.coley.recaf.ui.control.richtext.suggest.TabCompletionConfig;
 import software.coley.recaf.ui.control.richtext.suggest.java.JavaTabCompleter;
 import software.coley.recaf.ui.control.richtext.suggest.typeindex.TypeIndexService;
@@ -128,6 +133,13 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 	private long decompileRequest;
 	private boolean cleanPreview;
 	private final Label previewStatus = new Label();
+	private final HBox patchRibbon = new HBox(8);
+	private final ProgressBar patchProgress = new ProgressBar();
+	private final Label patchLabel = new Label();
+	private final HBox patchActions = new HBox(6);
+	private final UnifiedDiffView diffView = new UnifiedDiffView();
+	private String baselineSource;
+	private boolean showingDiff;
 	private DecompileFailurePane failurePane;
 
 	protected AbstractDecompilePane(@Nonnull DecompilerPaneConfig decompileConfig,
@@ -239,7 +251,136 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 		}, FxThreadUtil.executor());
 
 		// Layout
+		patchRibbon.getStyleClass().add("patch-ribbon");
+		patchRibbon.setAlignment(Pos.CENTER_LEFT);
+		patchLabel.getStyleClass().add("patch-label");
+		patchProgress.setProgress(ProgressBar.INDETERMINATE_PROGRESS);
+		Region patchSpacer = new Region();
+		HBox.setHgrow(patchSpacer, Priority.ALWAYS);
+		patchRibbon.getChildren().addAll(patchProgress, patchLabel, patchSpacer, patchActions);
+		patchRibbon.setVisible(false);
+		patchRibbon.setManaged(false);
+		contextActionSupport.getSelectionToolbar().setOnPatchListener(this::showQuickPatchNotice);
 		setCenter(editor);
+	}
+
+	/** Displays an in-progress "Patching bytecode…" status ribbon above the editor. */
+	protected void showPatchingRibbon(@Nonnull String message) {
+		patchRibbon.getStyleClass().removeAll("patch-success", "patch-error");
+		patchProgress.setVisible(true);
+		patchProgress.setManaged(true);
+		patchLabel.setText(message);
+		patchActions.getChildren().clear();
+		patchRibbon.setVisible(true);
+		patchRibbon.setManaged(true);
+		if (getTop() == null || getTop() == patchRibbon)
+			setTop(patchRibbon);
+	}
+
+	/** Displays a green completion state on the patching ribbon. */
+	protected void showPatchSuccessRibbon(@Nonnull String message) {
+		patchRibbon.getStyleClass().removeAll("patch-success", "patch-error");
+		patchRibbon.getStyleClass().add("patch-success");
+		patchProgress.setVisible(false);
+		patchProgress.setManaged(false);
+		patchLabel.setText(message);
+		Button dismiss = new Button("Dismiss");
+		dismiss.setOnAction(e -> hidePatchRibbon());
+		patchActions.getChildren().setAll(dismiss);
+		patchRibbon.setVisible(true);
+		patchRibbon.setManaged(true);
+		if (getTop() == null || getTop() == patchRibbon)
+			setTop(patchRibbon);
+	}
+
+	/** Displays an error state on the patching ribbon when compilation or patching fails. */
+	protected void showPatchErrorRibbon(@Nonnull String message) {
+		patchRibbon.getStyleClass().removeAll("patch-success", "patch-error");
+		patchRibbon.getStyleClass().add("patch-error");
+		patchProgress.setVisible(false);
+		patchProgress.setManaged(false);
+		patchLabel.setText(message);
+		Button dismiss = new Button("Dismiss");
+		dismiss.setOnAction(e -> hidePatchRibbon());
+		patchActions.getChildren().setAll(dismiss);
+		patchRibbon.setVisible(true);
+		patchRibbon.setManaged(true);
+		if (getTop() == null || getTop() == patchRibbon)
+			setTop(patchRibbon);
+	}
+
+	/** Shows a quiet notice after a quick selection-toolbar patch modifies the source buffer. */
+	protected void showQuickPatchNotice(@Nonnull String summary) {
+		patchRibbon.getStyleClass().removeAll("patch-success", "patch-error");
+		patchProgress.setVisible(false);
+		patchProgress.setManaged(false);
+		String base = baselineSource;
+		String current = editor.getText();
+		patchActions.getChildren().clear();
+		if (base != null && !base.equals(current)) {
+			UnifiedDiffUtil.DiffResult diff = UnifiedDiffUtil.diff(base, current);
+			patchLabel.setText("Patched in editor (" + summary + ") — +" + diff.added() + " -" + diff.deleted());
+			Button diffBtn = new Button(showingDiff ? "Hide diff" : "Diff +" + diff.added() + " -" + diff.deleted());
+			diffBtn.setOnAction(e -> toggleUnifiedDiff());
+			Button revert = new Button("Revert");
+			revert.setOnAction(e -> revertToBaseline());
+			patchActions.getChildren().addAll(diffBtn, revert);
+		} else {
+			patchLabel.setText("Patched in editor (" + summary + ") — press Ctrl+S to compile bytecode");
+		}
+		Button compile = new Button("Compile");
+		compile.setOnAction(e -> onRequestSave());
+		Button dismiss = new Button("Dismiss");
+		dismiss.setOnAction(e -> {
+			if (showingDiff) toggleUnifiedDiff();
+			hidePatchRibbon();
+		});
+		patchActions.getChildren().addAll(compile, dismiss);
+		patchRibbon.setVisible(true);
+		patchRibbon.setManaged(true);
+		if (getTop() == null || getTop() == patchRibbon)
+			setTop(patchRibbon);
+		if (showingDiff && base != null)
+			diffView.showDiff(base, current);
+	}
+
+	/** Updates the baseline snapshot used by the unified diff view (called after decompile or successful compile). */
+	protected void markBaselineSource(@Nonnull String source) {
+		baselineSource = source;
+		if (showingDiff)
+			toggleUnifiedDiff();
+	}
+
+	private void toggleUnifiedDiff() {
+		showingDiff = !showingDiff;
+		if (showingDiff && baselineSource != null) {
+			diffView.showDiff(baselineSource, editor.getText());
+			setCenter(diffView);
+		} else {
+			showingDiff = false;
+			setCenter(editor);
+		}
+	}
+
+	private void revertToBaseline() {
+		if (baselineSource == null)
+			return;
+		if (showingDiff)
+			toggleUnifiedDiff();
+		editor.getCodeArea().replaceText(baselineSource);
+		hidePatchRibbon();
+	}
+
+	/** Hook overridden by {@link JvmDecompilerPane} to trigger bytecode compilation from the ribbon. */
+	protected void onRequestSave() {
+		// No-op in base class.
+	}
+
+	protected void hidePatchRibbon() {
+		patchRibbon.setVisible(false);
+		patchRibbon.setManaged(false);
+		if (getTop() == patchRibbon)
+			setTop(null);
 	}
 
 	/**
@@ -522,6 +663,7 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 						area.getUndoManager().forgetHistory();
 						area.getUndoManager().mark();
 					}
+					markBaselineSource(text);
 
 					String backendName = result.getDecompilerName();
 					if (hasIssues)

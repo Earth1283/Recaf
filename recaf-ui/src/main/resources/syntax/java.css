@@ -1,39 +1,70 @@
+/* JetBrains Islands Dark–inspired Java syntax & AST semantic highlighting */
 .code-area .keyword {
     -fx-fill: #cf8e6d;
 }
 
 .code-area .string {
-    -fx-fill: #85a876;
+    -fx-fill: #6aab73;
 }
 
-.code-area .constant {
-	-fx-fill: #6ea3c9;
+.code-area .constant,
+.code-area .java-number {
+    -fx-fill: #2aacb8;
+}
+
+.code-area .java-bool-null {
+    -fx-fill: #cf8e6d;
 }
 
 .code-area .annotation {
-    -fx-fill: #bbb568;
+    -fx-fill: #b3ae60;
+}
+
+.code-area .java-type {
+    -fx-fill: #b9c8dd;
+}
+
+.code-area .java-method {
+    -fx-fill: #56a8f5;
+}
+
+.code-area .java-field {
+    -fx-fill: #c77dbb;
+}
+
+.code-area .java-const-field {
+    -fx-fill: #c77dbb;
+    -fx-font-style: italic;
+}
+
+.code-area .java-param {
+    -fx-fill: #bcbec4;
 }
 
 .code-area .comment-javadoc {
-	-fx-fill: rgb(105, 135, 215);
+    -fx-fill: #5f826b;
+    -fx-font-style: italic;
 }
 
 .code-area .comment-javadoc-link {
-    -fx-fill: rgb(210, 220, 235);
+    -fx-fill: #7ea8be;
 }
 
 .code-area .comment-javadoc-tag {
+    -fx-fill: #67a37c;
     -fx-font-weight: bold;
 }
 
 .code-area .comment-javadoc-name {
-    -fx-fill: rgb(165, 200, 255);
+    -fx-fill: #8bb8d0;
 }
 
 .code-area .comment-multi {
-	-fx-fill: #91969e;
+    -fx-fill: #7a7e85;
+    -fx-font-style: italic;
 }
 
 .code-area .comment-line {
-	-fx-fill: #91969e;
+    -fx-fill: #7a7e85;
+    -fx-font-style: italic;
 }

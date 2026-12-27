@@ -140,9 +140,10 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	private final FoldTracking foldTracking = new FoldTracking();
 	private final InlayHintTracking inlayHintTracking = new InlayHintTracking();
 	private final CodeLensTracking codeLensTracking = new CodeLensTracking();
-	private final VariableValueHover variableHover = new VariableValueHover(this::resolveVariableValue);
+	private final VariableValueHover variableHover;
+	private final SelectionActionToolbar selectionToolbar;
 	private final FoldGutterGraphicFactory foldGutterGraphicFactory = new FoldGutterGraphicFactory();
-	private final InlayHintGraphicFactory inlayHintGraphicFactory = new InlayHintGraphicFactory();
+	private final InlayHintGraphicFactory inlayHintGraphicFactory;
 	private final CodeLensGraphicFactory codeLensGraphicFactory = new CodeLensGraphicFactory();
 	private final InheritanceGutterGraphicFactory inheritanceGutterGraphicFactory;
 	private final CellConfigurationService cellConfigurationService;
@@ -157,6 +158,8 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	private final Parser parser;
 	private final java.util.concurrent.atomic.AtomicLong codeLensGeneration = new java.util.concurrent.atomic.AtomicLong();
 	private final ChangeListener<Boolean> inlayConfigListener = (ob, old, cur) -> populateInlayHints();
+	private final ChangeListener<DecompilerPaneConfig.InlayHintMode> inlayModeListener = (ob, old, cur) -> populateInlayHints();
+	private final ChangeListener<Integer> hoverDelayListener = (ob, old, cur) -> syncHoverDelay();
 	private final ChangeListener<Boolean> codeLensConfigListener = (ob, old, cur) -> populateCodeLens();
 	private final CommentUpdateListener commentUpdateListener = new CommentUpdateListener() {
 		@Override
@@ -211,6 +214,11 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 		this.searchService = searchService;
 		this.actions = actions;
 		this.decompileConfig = decompileConfig;
+		this.variableHover = new VariableValueHover(this::resolveVariableValue,
+				() -> Duration.ofMillis(Math.max(150, decompileConfig.getHoverDelayMs().getValue())));
+		this.selectionToolbar = new SelectionActionToolbar(this, actions);
+		this.inlayHintGraphicFactory = new InlayHintGraphicFactory(
+				() -> decompileConfig.getInlayHintMode().getValue() == DecompilerPaneConfig.InlayHintMode.HOVER);
 		this.workspace = workspaceManager.getCurrent();
 		this.graph = graphService.getOrCreateInheritanceGraph(workspace);
 		parser = astService.getSharedJavaParser();
@@ -648,6 +656,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 					populateFoldTracking();
 					populateInlayHints();
 					populateCodeLens();
+					applySemanticHighlighting(resultingUnit, newResolver, text);
 
 					// Run queued selection task
 					if (queuedSelectionTask != null)
@@ -808,8 +817,15 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	/**
 	 * Parse the AST for inlay hints and update {@link #inlayHintTracking}.
 	 */
+	private void syncHoverDelay() {
+		Editor localEditor = editor;
+		if (localEditor != null)
+			FxThreadUtil.run(() -> variableHover.syncDelay(localEditor));
+	}
+
 	private void populateInlayHints() {
-		if (!decompileConfig.getShowInlayHints().getValue()) {
+		if (!decompileConfig.getShowInlayHints().getValue()
+				|| decompileConfig.getInlayHintMode().getValue() == DecompilerPaneConfig.InlayHintMode.OFF) {
 			inlayHintTracking.clear();
 			if (editor != null)
 				FxThreadUtil.run(() -> editor.redrawParagraphGraphics());
@@ -831,6 +847,32 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 					logger.error("Failed to compute inlay hints", t);
 					return null;
 				});
+	}
+
+	private void applySemanticHighlighting(@Nonnull CompilationUnitModel localUnit,
+	                                       @Nonnull ResolverAdapter localResolver,
+	                                       @Nonnull String expectedSource) {
+		CompletableFuture.supplyAsync(() -> JavaSemanticHighlighter.collect(localUnit, localResolver), ThreadUtil.executor())
+				.thenAcceptAsync(spans -> {
+					if (spans.isEmpty() || editor == null || unit != localUnit || !expectedSource.equals(editor.getText()))
+						return;
+					var current = editor.getStyleSpans();
+					if (current.length() != expectedSource.length())
+						return;
+					editor.setStyleSpans(0, JavaSemanticHighlighter.merge(current, spans));
+				}, FxThreadUtil.executor())
+				.exceptionally(t -> {
+					logger.debug("Semantic highlighting skipped", t);
+					return null;
+				});
+	}
+
+	/**
+	 * @return Floating selection toolbar attached to this editor.
+	 */
+	@Nonnull
+	public SelectionActionToolbar getSelectionToolbar() {
+		return selectionToolbar;
 	}
 
 	/**
@@ -993,6 +1035,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	public void install(@Nonnull Editor editor) {
 		this.editor = editor;
 		variableHover.install(editor);
+		selectionToolbar.install(editor);
 
 		// Setup inheritance, fold, inlay hint, and CodeLens tracking first.
 		inheritanceTracking.install(editor);
@@ -1021,6 +1064,8 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 		editor.getRootLineGraphicFactory().addLineGraphicFactory(codeLensGraphicFactory);
 		commentManager.addCommentListener(commentUpdateListener);
 		decompileConfig.getShowInlayHints().addChangeListener(inlayConfigListener);
+		decompileConfig.getInlayHintMode().addChangeListener(inlayModeListener);
+		decompileConfig.getHoverDelayMs().addChangeListener(hoverDelayListener);
 		decompileConfig.getShowCodeLensReferences().addChangeListener(codeLensConfigListener);
 		decompileConfig.getShowCodeLensComments().addChangeListener(codeLensConfigListener);
 
@@ -1089,9 +1134,12 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	public void uninstall(@Nonnull Editor editor) {
 		commentManager.removeCommentListener(commentUpdateListener);
 		decompileConfig.getShowInlayHints().removeChangeListener(inlayConfigListener);
+		decompileConfig.getInlayHintMode().removeChangeListener(inlayModeListener);
+		decompileConfig.getHoverDelayMs().removeChangeListener(hoverDelayListener);
 		decompileConfig.getShowCodeLensReferences().removeChangeListener(codeLensConfigListener);
 		decompileConfig.getShowCodeLensComments().removeChangeListener(codeLensConfigListener);
 		codeLensGeneration.incrementAndGet();
+		selectionToolbar.uninstall(editor);
 		variableHover.uninstall(editor);
 		inheritanceTracking.uninstall(editor);
 		foldTracking.uninstall(editor);
@@ -1133,7 +1181,10 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 	@Override
 	public void close() {
-		FxThreadUtil.run(variableHover::hide);
+		FxThreadUtil.run(() -> {
+			variableHover.hide();
+			selectionToolbar.hide();
+		});
 		if (!parseThreadPool.isShutdown())
 			parseThreadPool.shutdownNow();
 	}
