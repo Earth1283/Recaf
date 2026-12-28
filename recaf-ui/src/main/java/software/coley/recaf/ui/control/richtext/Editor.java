@@ -1,6 +1,5 @@
 package software.coley.recaf.ui.control.richtext;
 
-import com.google.common.collect.EvictingQueue;
 import jakarta.annotation.Nonnull;
 import jakarta.annotation.Nullable;
 import javafx.beans.value.ObservableValue;
@@ -19,6 +18,7 @@ import org.fxmisc.flowless.VirtualFlow;
 import org.fxmisc.richtext.CharacterHit;
 import org.fxmisc.richtext.CodeArea;
 import org.fxmisc.richtext.GenericStyledArea;
+import org.fxmisc.richtext.MultiChangeBuilder;
 import org.fxmisc.richtext.NavigationActions;
 import org.fxmisc.richtext.StyleActions;
 import org.fxmisc.richtext.model.PlainTextChange;
@@ -64,6 +64,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
 /**
@@ -92,10 +93,8 @@ public class Editor extends BorderPane implements Closing {
 	private final ExecutorService syntaxPool = ThreadPoolFactory.newSingleThreadExecutor("syntax-highlight");
 	private final RootLineGraphicFactory rootLineGraphicFactory = new RootLineGraphicFactory(this);
 	private final EventStream<Change<Integer>> caretPosEventStream;
-	private final EvictingQueue<KeyCode> recentKeys = EvictingQueue.create(5);
 	private ReadOnlyStyledDocument<Collection<String>, String, Collection<String>> lastDocumentSnapshot;
 	private ScrollReset lastScrollReset = null;
-	private CaretReset lastCaretReset = null;
 	private boolean typing;
 	private SelectedWordHighlighting selectedWordHighlighting;
 	private TabCompleter<?> tabCompleter;
@@ -126,7 +125,6 @@ public class Editor extends BorderPane implements Closing {
 		// Add event filter to hook tab usage.
 		codeArea.addEventFilter(KeyEvent.KEY_PRESSED, e -> {
 			try {
-				recentKeys.add(e.getCode());
 				if (e.getCode() == KeyCode.TAB)
 					handleTab(e);
 				else if (e.getCode() == KeyCode.ENTER)
@@ -148,13 +146,9 @@ public class Editor extends BorderPane implements Closing {
 		// which would be a huge pain in the ass.
 		codeArea.setUseInitialStyleForInsertion(false);
 
-		// Register a text change listener for updating caret/scroll positions after text updates.
+		// Register a text change listener for flagging typing and restoring the scroll position after text updates.
 		codeArea.plainTextChanges().addObserver(change -> {
 			typing = true;
-			if (lastCaretReset != null) {
-				lastCaretReset.changed(change);
-				lastCaretReset = null;
-			}
 			if (lastScrollReset != null) {
 				lastScrollReset.changed(change);
 				lastScrollReset = null;
@@ -182,13 +176,10 @@ public class Editor extends BorderPane implements Closing {
 						// Pass to syntax highlighter.
 						if (syntaxHighlighter != null) {
 							for (PlainTextChange change : changes) {
-								schedule(syntaxPool, FALLBACK_STYLE_RESULT, () -> {
-									String text = getText();
-									IntRange range = SyntaxUtil.getRangeForRestyle(text, getStyleSpans(), syntaxHighlighter, change);
-									int start = range.start();
-									int end = range.end();
-									return new StyleResult(syntaxHighlighter.createStyleSpans(text, start, end), start);
-								}, result -> setStyleSpans(result.position(), result.spans()));
+								IntRange changed = SyntaxUtil.changeRange(change);
+								schedule(syntaxPool, FALLBACK_STYLE_RESULT,
+										() -> restyle(changed.start(), changed.end()),
+										result -> setStyleSpans(result.position(), result.spans()));
 							}
 						}
 
@@ -220,7 +211,7 @@ public class Editor extends BorderPane implements Closing {
 		if (selectedWordHighlighting != null)
 			selectedWordHighlighting.uninstall(this);
 		if (selectedBracketTracking != null)
-			selectedBracketTracking.close();
+			selectedBracketTracking.uninstall(this);
 		if (!syntaxPool.isShutdown())
 			syntaxPool.shutdownNow();
 	}
@@ -316,8 +307,8 @@ public class Editor extends BorderPane implements Closing {
 	}
 
 	/**
-	 * The passed inputs for the position will be modified as per
-	 * {@link SyntaxUtil#getRangeForRestyle(String, StyleSpans, SyntaxHighlighter, PlainTextChange)}.
+	 * The passed inputs for the position will be widened as per
+	 * {@link SyntaxUtil#getRangeForRestyle(String, SyntaxUtil.StyleSpanSource, SyntaxHighlighter, int, int)}.
 	 * For this reason, you do not have to be super exact with the given values.
 	 *
 	 * @param position
@@ -330,15 +321,31 @@ public class Editor extends BorderPane implements Closing {
 	@Nonnull
 	public CompletableFuture<Void> restyleAtPosition(int position, int length) {
 		if (syntaxHighlighter != null) {
-			return schedule(syntaxPool, FALLBACK_STYLE_RESULT, () -> {
-				IntRange range = SyntaxUtil.getRangeForRestyle(getText(), getStyleSpans(),
-						syntaxHighlighter, new PlainTextChange(position, "", ".".repeat(length)));
-				int start = range.start();
-				int end = range.end();
-				return new StyleResult(syntaxHighlighter.createStyleSpans(getText(), start, end), start);
-			}, result -> setStyleSpans(result.position(), result.spans()));
+			return schedule(syntaxPool, FALLBACK_STYLE_RESULT,
+					() -> restyle(position, position + length),
+					result -> setStyleSpans(result.position(), result.spans()));
 		}
 		return CompletableFuture.completedFuture(null);
+	}
+
+	/**
+	 * Highlights the area around a changed range of the document. Runs on the syntax thread.
+	 *
+	 * @param changeStart
+	 * 		Start of the changed text.
+	 * @param changeEnd
+	 * 		End of the changed text, exclusive.
+	 *
+	 * @return Styles for the range to restyle, and its start.
+	 */
+	@Nonnull
+	private StyleResult restyle(int changeStart, int changeEnd) {
+		// Text and styles come from one snapshot, so the range is computed on the text it is applied to.
+		var document = codeArea.getContent().snapshot();
+		String text = document.getText();
+		IntRange range = SyntaxUtil.getRangeForRestyle(text, document::getStyleSpans, syntaxHighlighter, changeStart, changeEnd);
+		int start = range.start();
+		return new StyleResult(syntaxHighlighter.createStyleSpans(text, start, range.end()), start);
 	}
 
 	/**
@@ -358,19 +365,26 @@ public class Editor extends BorderPane implements Closing {
 	 * <b>Must be called on FX thread.</b>
 	 */
 	public void redrawParagraphGraphics() {
-		int startParagraphIndex = Math.max(0, virtualFlow.getFirstVisibleIndex() - 1);
-		int endParagraphIndex = Math.min(codeArea.getParagraphs().size() - 1, virtualFlow.getLastVisibleIndex());
-		for (int i = startParagraphIndex; i <= endParagraphIndex; i++)
-			if (!codeArea.isFolded(i))
-				codeArea.recreateParagraphGraphic(i);
+		redrawParagraphGraphics(0, Integer.MAX_VALUE);
 	}
 
 	/**
-	 * @return Current style spans for the entire document.
+	 * Redraw visible paragraph graphics within the given range.
+	 * Paragraphs outside the visible area or folded away are skipped.
+	 * <br>
+	 * <b>Must be called on FX thread.</b>
+	 *
+	 * @param startParagraph
+	 * 		First paragraph index to redraw, inclusive.
+	 * @param endParagraph
+	 * 		Last paragraph index to redraw, inclusive.
 	 */
-	@Nonnull
-	public StyleSpans<Collection<String>> getStyleSpans() {
-		return codeArea.getStyleSpans(0, getTextLength());
+	public void redrawParagraphGraphics(int startParagraph, int endParagraph) {
+		int startParagraphIndex = Math.max(startParagraph, Math.max(0, virtualFlow.getFirstVisibleIndex() - 1));
+		int endParagraphIndex = Math.min(endParagraph, Math.min(codeArea.getParagraphs().size() - 1, virtualFlow.getLastVisibleIndex()));
+		for (int i = startParagraphIndex; i <= endParagraphIndex; i++)
+			if (!codeArea.isFolded(i))
+				codeArea.recreateParagraphGraphic(i);
 	}
 
 	/**
@@ -405,21 +419,29 @@ public class Editor extends BorderPane implements Closing {
 		if (text == null)
 			text = "";
 
-		// Prepare reset of caret/scroll position
-		lastCaretReset = new CaretReset(codeArea.getCaretPosition());
+		// Nothing to do if the text is already what was asked for.
+		String current = getText();
+		TextDiff diff = TextDiff.between(current, text);
+		if (diff == null)
+			return;
+
+		// Prepare reset of scroll position, consumed by the change event of the replacement below.
 		lastScrollReset = new ScrollReset(virtualFlow.getFirstVisibleIndex());
 
-		// Replace the full text document
-		if (getTextLength() == 0) {
+		// Nothing to diff against in an empty document.
+		if (current.isEmpty()) {
 			codeArea.appendText(text);
-		} else {
-			codeArea.replaceText(text);
-
-			// Whole text replacement often results in the text not applying a restyle, resulting in all default text.
-			// Scheduling a restyle at the start ensures if this happens it gets fixed in the next FX update cycle.
-			if (!text.isBlank())
-				restyleAtPosition(0, 0);
+			return;
 		}
+
+		// Replace only the differing range, unless that range has folded paragraphs which are not safe to edit.
+		if (hasFoldedParagraph(diff.start(), diff.end()))
+			diff = new TextDiff(0, current.length(), text);
+		codeArea.replaceText(diff.start(), diff.end(), diff.replacement());
+
+		// Inserted text copies the style of its neighbors, which is stale for the replaced range.
+		if (!diff.replacement().isEmpty())
+			restyleAtPosition(diff.start(), diff.replacement().length());
 	}
 
 	/**
@@ -437,44 +459,6 @@ public class Editor extends BorderPane implements Closing {
 		int paragraph = Math.min(caretParagraph, Math.max(0, area.getParagraphs().size() - 1));
 		int column = Math.min(caretColumn, area.getParagraphLength(paragraph));
 		area.moveTo(paragraph, column);
-	}
-
-	/**
-	 * Adds a tab indentation into the given paragraph.
-	 *
-	 * @param paragraph
-	 * 		Paragraph to indent.
-	 */
-	public void indent(int paragraph) {
-		String paragraphContents = codeArea.getParagraph(paragraph).getText();
-		int column = 0;
-		for (; column < paragraphContents.length(); column++) {
-			char c = paragraphContents.charAt(column);
-			if (c != ' ' && c != '\t') break;
-		}
-		codeArea.insert(paragraph, column, newText("\t"));
-	}
-
-	/**
-	 * Removes indentation from the given paragraph.
-	 *
-	 * @param paragraph
-	 * 		Paragraph to unindent.
-	 *
-	 * @return {@code true} when there was text removed (successful unindentation).
-	 */
-	public boolean unindent(int paragraph) {
-		String paragraphContents = codeArea.getParagraph(paragraph).getText();
-		int column = 0;
-		for (; column < paragraphContents.length(); column++) {
-			char c = paragraphContents.charAt(column);
-			if (c != ' ' && c != '\t') break;
-		}
-		if (column > 0) {
-			codeArea.deleteText(paragraph, column - 1, paragraph, column);
-			return true;
-		}
-		return false;
 	}
 
 	/**
@@ -870,6 +854,23 @@ public class Editor extends BorderPane implements Closing {
 	}
 
 	/**
+	 * @param start
+	 * 		Start text offset of the range to check.
+	 * @param end
+	 * 		End text offset of the range to check.
+	 *
+	 * @return {@code true} when any paragraph in the given range is folded away.
+	 */
+	public boolean hasFoldedParagraph(int start, int end) {
+		int startParagraph = codeArea.offsetToPosition(start, TwoDimensional.Bias.Forward).getMajor();
+		int endParagraph = codeArea.offsetToPosition(end, TwoDimensional.Bias.Forward).getMajor();
+		for (int i = startParagraph; i <= endParagraph; i++)
+			if (codeArea.isFolded(i))
+				return true;
+		return false;
+	}
+
+	/**
 	 * Collapses the given paragraph range, hiding {@code startParagraph + 1} to {@code endParagraph},
 	 * {@code startParagraph} itself is kept as header.
 	 *
@@ -960,6 +961,8 @@ public class Editor extends BorderPane implements Closing {
 	 *
 	 * @param event
 	 * 		Key event where {@link KeyCode#ENTER} was pressed.
+	 *
+	 * @see IndentationStyle#newline(String, String)
 	 */
 	private void handleNewline(@Nonnull KeyEvent event) {
 		// Consume the event so the normal 'enter' behavior is skipped.
@@ -971,55 +974,15 @@ public class Editor extends BorderPane implements Closing {
 		if (!shiftMask && handleTabCompletion(event))
 			return;
 
-		// If there is selected contents, newline should replace it.
+		// The selection, if any, is replaced by the newline as part of the same edit.
 		IndexRange selection = codeArea.getSelection();
-		if (selection.getLength() > 0) {
-			codeArea.replace(selection.getStart(), selection.getEnd(), newText("\n"));
-			return;
-		}
-
-		// Compute matching indentation level.
-		int paragraph = codeArea.getCurrentParagraph();
-		String paragraphContents = codeArea.getParagraph(paragraph).getText();
-		int indent = 0;
-		for (; indent < paragraphContents.length(); indent++) {
-			char c = paragraphContents.charAt(indent);
-			if (c != ' ' && c != '\t') break;
-		}
-
-		// Padding to insert in into the next line.
-		String padding = paragraphContents.substring(0, indent);
-
-		// For open brackets we'd like to do an extra level of indentation
-		// and also complete the brace for the user.
-		char closingBrace = '\0';
-		for (int i = paragraphContents.length() - 1; i >= indent; i--) {
-			char c = paragraphContents.charAt(i);
-			if (c == '{') {
-				closingBrace = '}';
-				padding += '\t';
-				break;
-			} else if (c == '[') {
-				closingBrace = ']';
-				padding += '\t';
-				break;
-			} else if (c != ' ' && c != '\t') {
-				break;
-			}
-		}
-
-		// Insert the indented newline + closing brace (if needed)
-		int caret = codeArea.getCaretPosition();
-		if (closingBrace == '\0' || !recentKeys.contains(KeyCode.OPEN_BRACKET)) {
-			codeArea.insertText(caret, '\n' + padding);
-		} else {
-			// Insert the '}' or ']' and move the caret between
-			codeArea.insertText(caret, '\n' + padding + '\n' + StringUtil.limit(padding, padding.length() - 1) + closingBrace);
-			codeArea.moveTo(caret + padding.length() + 1);
-		}
-
-		// Clear recent keys so that we reset the state of tracking for the open-bracket key.
-		recentKeys.clear();
+		TwoDimensional.Position start = codeArea.offsetToPosition(selection.getStart(), TwoDimensional.Bias.Forward);
+		String lineBeforeCaret = codeArea.getParagraph(start.getMajor()).substring(0, start.getMinor());
+		int lookaheadEnd = Math.min(codeArea.getLength(), selection.getEnd() + IndentationStyle.NEWLINE_LOOKAHEAD);
+		String textAfterCaret = codeArea.getText(selection.getEnd(), lookaheadEnd);
+		IndentationStyle.NewlineEdit edit = detectIndentation().newline(lineBeforeCaret, textAfterCaret);
+		codeArea.replaceText(selection.getStart(), selection.getEnd() + edit.deleteAfter(), edit.text());
+		codeArea.moveTo(selection.getStart() + edit.caretOffset());
 	}
 
 	private void handleVerticalNavigation(@Nonnull KeyEvent event) {
@@ -1114,64 +1077,98 @@ public class Editor extends BorderPane implements Closing {
 	}
 
 	/**
-	 * Handles tab events.
+	 * Handles tab and shift-tab events.
+	 * Indents or unindents the selected lines, or inserts a tab character at the caret.
 	 *
 	 * @param event
 	 * 		Key event where {@link KeyCode#TAB} was pressed.
 	 */
 	private void handleTab(@Nonnull KeyEvent event) {
 		IndexRange selection = codeArea.getSelection();
+		boolean shift = event.isShiftDown();
 
-		// Skip if selection is empty (unless doing shift-tab for unindentation)
-		if (selection.getLength() == 0 && !event.isShiftDown()) {
+		// Without a selection, tab inserts indentation at the caret. Shift-tab still unindents the line.
+		if (selection.getLength() == 0 && !shift) {
 			// Abort if handling tab completion.
-			if (handleTabCompletion(event))
+			if (handleTabCompletion(event)) {
 				event.consume();
+				return;
+			}
 
-			// Skip tab handling below.
+			// The default handling inserts a tab character, which only suits tab-indented documents.
+			IndentationStyle style = detectIndentation();
+			if (style.usesTabs())
+				return;
+			event.consume();
+			String lineBeforeCaret = codeArea.getParagraph(codeArea.getCurrentParagraph()).substring(0, codeArea.getCaretColumn());
+			codeArea.insertText(codeArea.getCaretPosition(), style.tabInsertion(lineBeforeCaret));
 			return;
 		}
 
 		// Consume the event so the tab key does not get handled (no insertion of \t)
 		event.consume();
 
-		// Detailed selection info.
-		TwoDimensional.Position selectionStart2D = codeArea.offsetToPosition(selection.getStart(), TwoDimensional.Bias.Forward);
-		TwoDimensional.Position selectionEnd2D = codeArea.offsetToPosition(selection.getEnd(), TwoDimensional.Bias.Forward);
-		boolean isMultiLine = selectionStart2D.getMajor() != selectionEnd2D.getMajor();
+		// Compute the edit for all covered lines.
+		boolean reversed = codeArea.getCaretPosition() < codeArea.getAnchor();
+		TwoDimensional.Position start = codeArea.offsetToPosition(selection.getStart(), TwoDimensional.Bias.Forward);
+		TwoDimensional.Position end = codeArea.offsetToPosition(selection.getEnd(), TwoDimensional.Bias.Forward);
+		IndentationStyle style = detectIndentation();
+		IntFunction<String> lines = i -> codeArea.getParagraph(i).getText();
+		IndentationStyle.BlockEdit edit = shift ?
+				style.unindentBlock(lines, start.getMajor(), start.getMinor(), end.getMajor(), end.getMinor()) :
+				style.indentBlock(lines, start.getMajor(), start.getMinor(), end.getMajor(), end.getMinor());
+		if (!edit.changed())
+			return;
 
-		// Check if text selection is multi-line
-		boolean doShift = false;
-		if (isMultiLine) {
-			// Insert a '\t' before the first non-whitespace character of all selected paragaphs.
-			int start = selection.getStart();
-			int end = selection.getEnd();
-			int startParagraph = codeArea.offsetToPosition(start, TwoDimensional.Bias.Forward).getMajor();
-			int endParagraph = codeArea.offsetToPosition(end, TwoDimensional.Bias.Backward).getMajor();
-			for (int i = startParagraph; i <= endParagraph; i++) {
-				// Not ideal as it counts as multiple actions (not undo-able in one go) but good enough for now.
-				if (event.isShiftDown()) {
-					doShift = unindent(i);
-				} else {
-					doShift = true;
-					indent(i);
-				}
-			}
-		} else {
-			// Insert a '\t' before the first non-whitespace character of the paragraph.
-			int paragraph = codeArea.getCurrentParagraph();
-			if (event.isShiftDown()) {
-				doShift = unindent(paragraph);
-			} else {
-				doShift = true;
-				indent(paragraph);
-			}
-		}
+		applyBlockEdit(edit);
 
 		// Re-select the original text.
-		if (doShift)
-			codeArea.selectRange(selectionStart2D.getMajor(), selectionStart2D.getMinor() + 1,
-					selectionEnd2D.getMajor(), selectionEnd2D.getMinor() + 1);
+		if (reversed)
+			codeArea.selectRange(end.getMajor(), edit.endColumn(), start.getMajor(), edit.startColumn());
+		else
+			codeArea.selectRange(start.getMajor(), edit.startColumn(), end.getMajor(), edit.endColumn());
+	}
+
+	/**
+	 * Applies a block edit to the document, preserving fold states.
+	 *
+	 * @param edit
+	 * 		Block edit to apply.
+	 */
+	private void applyBlockEdit(@Nonnull IndentationStyle.BlockEdit edit) {
+		int start = codeArea.getAbsolutePosition(edit.firstLine(), 0);
+		int end = codeArea.getAbsolutePosition(edit.lastLine(), codeArea.getParagraphLength(edit.lastLine()));
+
+		// One replacement is also one change event.
+		if (!hasFoldedParagraph(start, end)) {
+			codeArea.replaceText(start, end, edit.replacement());
+			return;
+		}
+
+		// Replacing folded paragraphs drops their fold state, so only touch the start of each changed line.
+		String[] lines = edit.replacement().split("\n", -1);
+		MultiChangeBuilder<Collection<String>, String, Collection<String>> changes = codeArea.createMultiChange(lines.length);
+		for (int i = 0; i < lines.length; i++) {
+			int paragraph = edit.firstLine() + i;
+			int lineStart = codeArea.getAbsolutePosition(paragraph, 0);
+			int shift = lines[i].length() - codeArea.getParagraphLength(paragraph);
+			if (shift > 0) {
+				// Insertion at the start of a paragraph would otherwise take the style of the inserted text.
+				changes.replace(lineStart, lineStart, ReadOnlyStyledDocument.fromString(lines[i].substring(0, shift),
+						codeArea.getParagraph(paragraph).getParagraphStyle(), codeArea.getInitialTextStyle(), codeArea.getSegOps()));
+			} else if (shift < 0)
+				changes.deleteText(lineStart, lineStart - shift);
+		}
+		changes.commit();
+	}
+
+	/**
+	 * @return Indentation style of the document, sampled around the caret.
+	 */
+	@Nonnull
+	private IndentationStyle detectIndentation() {
+		return IndentationStyle.detect(codeArea.getCurrentParagraph(), codeArea.getParagraphs().size(),
+				i -> codeArea.getParagraph(i).getText());
 	}
 
 	/**
@@ -1200,23 +1197,6 @@ public class Editor extends BorderPane implements Closing {
 
 		private void changed(@Nonnull PlainTextChange change) {
 			showParagraphAtTop(firstIndex);
-		}
-	}
-
-	/**
-	 * Handles re-positioning the caret to the same location after the text document has been updated.
-	 *
-	 * @see #setText(String)
-	 */
-	private class CaretReset {
-		private final int pos;
-
-		CaretReset(int pos) {
-			this.pos = pos;
-		}
-
-		private void changed(@Nonnull PlainTextChange change) {
-			codeArea.moveTo(Math.min(codeArea.getLength(), pos));
 		}
 	}
 }

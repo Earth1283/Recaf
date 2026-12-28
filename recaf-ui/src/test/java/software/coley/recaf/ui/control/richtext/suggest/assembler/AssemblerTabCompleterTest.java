@@ -819,13 +819,19 @@ class AssemblerTabCompleterTest extends TestBase {
 				assertEquals(labelSource.replace("goto Tar", "goto Target"), area.getText());
 				completer.clearAst();
 
-				for (String text : List.of(prefix, prefix + "goto")) {
-					area.replaceText(text + "\n}");
-					area.moveTo(text.length());
-					pressTab.run();
-					assertEquals(text + "\t\n}", area.getText());
-					assertFalse(completer.isCompletionActive());
-				}
+				// Whitespace-only line defaults to tab indentation; non-blank 4-space indented line inserts spaces.
+				area.replaceText(prefix + "\n}");
+				area.moveTo(prefix.length());
+				pressTab.run();
+				assertEquals(prefix + "\t\n}", area.getText());
+				assertFalse(completer.isCompletionActive());
+
+				String gotoText = prefix + "goto";
+				area.replaceText(gotoText + "\n}");
+				area.moveTo(gotoText.length());
+				pressTab.run();
+				assertEquals(gotoText + "    \n}", area.getText());
+				assertFalse(completer.isCompletionActive());
 			} finally {
 				editor.setTabCompleter(null);
 				editor.close();

@@ -185,14 +185,12 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	private Future<?> lastFuture;
 	private String lastParsedSource;
 	private long lastTextChangeTimestamp;
-	private ClassPathNode path;
+	private volatile ClassPathNode path;
 	private Runnable queuedSelectionTask;
 	private volatile SelectionAfterParse selectionAfterParse;
 	private List<String> lineNeedles = List.of();
 	private String className;
-	private CompilationUnitModel unit;
-	private ResolverAdapter resolver;
-	private volatile HoverSource hoverSource;
+	private volatile AstSnapshot ast;
 	private Editor editor;
 	private ContextMenu menu;
 
@@ -248,7 +246,8 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	@Nullable
 	@Override
 	public CompilationUnitModel getUnit() {
-		return unit;
+		AstSnapshot snapshot = ast;
+		return snapshot == null ? null : snapshot.unit();
 	}
 
 	@Nonnull
@@ -260,7 +259,8 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	@Nullable
 	@Override
 	public ResolverAdapter getResolver() {
-		return resolver;
+		AstSnapshot snapshot = ast;
+		return snapshot == null ? null : snapshot.resolver();
 	}
 
 	/**
@@ -343,14 +343,15 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	 * 		Member to select.
 	 */
 	public void select(@Nonnull ClassMember member) {
-		CompilationUnitModel localUnit = unit;
-		ResolverAdapter localResolver = resolver;
-		if (localUnit == null || localResolver == null) {
+		AstSnapshot snapshot = ast;
+		if (snapshot == null) {
 			queuedSelectionTask = () -> select(member);
 		} else {
 			queuedSelectionTask = null;
 			List<String> needles = lineNeedles;
 			lineNeedles = List.of();
+			CompilationUnitModel localUnit = snapshot.unit();
+			ResolverAdapter localResolver = snapshot.resolver();
 			try {
 				for (ClassModel declaredClass : localUnit.getDeclaredClasses()) {
 					if (member.isField()) {
@@ -405,12 +406,13 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	 * 		Inner class to select.
 	 */
 	public void select(@Nonnull InnerClassInfo innerClass) {
-		CompilationUnitModel localUnit = unit;
-		ResolverAdapter localResolver = resolver;
-		if (localUnit == null || localResolver == null) {
+		AstSnapshot snapshot = ast;
+		if (snapshot == null) {
 			queuedSelectionTask = () -> select(innerClass);
 		} else {
 			queuedSelectionTask = null;
+			CompilationUnitModel localUnit = snapshot.unit();
+			ResolverAdapter localResolver = snapshot.resolver();
 			try {
 				ClassModel classModel = findInnerClassModel(localUnit, localResolver, innerClass);
 				if (classModel != null)
@@ -475,24 +477,17 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	 */
 	@Nullable
 	public PathNode<?> getEnclosingDeclarationPath(int pos, boolean resolveLambdas) {
-		CompilationUnitModel localUnit = unit;
-		ResolverAdapter localResolver = resolver;
+		AstSnapshot snapshot = ast;
 		ClassPathNode localPath = path;
 
 		// Skip if we don't have a valid AST to work with.
-		if (localUnit == null || localResolver == null || localPath == null)
+		if (snapshot == null || localPath == null)
 			return null;
+		ResolverAdapter localResolver = snapshot.resolver();
 
 		// Resolve the class we're in at the current position.
 		int astPos = offset(pos);
-		ClassModel classModel = null;
-		for (ClassModel candidate : localUnit.getRecursiveChildrenOfType(ClassModel.class)) {
-			Range candidateRange = candidate.getRange();
-			if (!candidateRange.isWithin(astPos))
-				continue;
-			if ((classModel == null || candidateRange.length() < classModel.getRange().length()))
-				classModel = candidate;
-		}
+		ClassModel classModel = findInnermostClass(snapshot.classes(), astPos);
 
 		// No class? No enclosing declaration path to return.
 		if (classModel == null)
@@ -525,9 +520,10 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 	@Nullable
 	private AstResolveResult resolvePosition(int pos, boolean doOffset) {
-		if (unit == null || resolver == null) return null;
+		AstSnapshot snapshot = ast;
+		if (snapshot == null) return null;
 		if (doOffset) pos = offset(pos);
-		AstResolveResult result = resolver.resolveThenAdapt(pos);
+		AstResolveResult result = snapshot.resolver().resolveThenAdapt(pos);
 		if (result != null) {
 			int finalPos = pos;
 			Unchecked.checkedForEach(contextManager.getResolveListeners(),
@@ -539,13 +535,12 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 	@Nullable
 	private Resolution resolveRawPositionSilently(int pos, boolean doOffset) {
-		CompilationUnitModel localUnit = unit;
-		ResolverAdapter localResolver = resolver;
-		if (localUnit == null || localResolver == null)
+		AstSnapshot snapshot = ast;
+		if (snapshot == null)
 			return null;
 		if (doOffset)
 			pos = offset(pos);
-		return localResolver.resolveAt(pos, null);
+		return snapshot.resolver().resolveAt(pos, null);
 	}
 
 	/**
@@ -584,7 +579,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	}
 
 	/**
-	 * Handle a full reparse of the source, updating the {@link #unit}.
+	 * Handle a full reparse of the source, updating the {@link #ast}.
 	 */
 	private void handleLongDurationChange() {
 		// Skip if parser is not ready yet.
@@ -613,7 +608,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 			// When code changes are made we want to notify users that while an existing unit is available
 			// an up-to-date one is still pending.
-			if (unit != null)
+			if (ast != null)
 				astAvailabilityButton.setNewParseInProgress();
 
 			// Parse the current source
@@ -628,9 +623,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 				}
 				long diffMs = (System.currentTimeMillis() - start);
 				if (resultingUnit.getDeclaredClasses().isEmpty()) {
-					unit = null;
-					resolver = null;
-					hoverSource = null;
+					ast = null;
 
 					logger.warn("Could not create Java AST model from source of: {} after {}ms", classNameEsc, diffMs);
 					astAvailabilityButton.setUnavailable();
@@ -645,10 +638,10 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 						editor.redrawParagraphGraphics();
 					});
 				} else {
-					unit = resultingUnit;
 					ResolverAdapter newResolver = astService.newJavaResolver(workspace, getPath(), resultingUnit);
-					resolver = newResolver;
-					hoverSource = new HoverSource(resultingUnit, newResolver);
+					List<ClassModel> classes = resultingUnit.getRecursiveChildrenOfType(ClassModel.class);
+					AstSnapshot newSnapshot = new AstSnapshot(resultingUnit, newResolver, classes);
+					ast = newSnapshot;
 
 					logger.debugging(l -> l.info("AST parsed successfully, took {}ms", diffMs));
 					astAvailabilityButton.setAvailable();
@@ -656,9 +649,9 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 					populateFoldTracking();
 					populateInlayHints();
 					populateCodeLens();
-					applySemanticHighlighting(resultingUnit, newResolver, text);
+					applySemanticHighlighting(newSnapshot, text);
 					FxThreadUtil.run(() -> {
-						if (editor != null && unit == resultingUnit && text.equals(editor.getText()))
+						if (editor != null && ast == newSnapshot && text.equals(editor.getText()))
 							selectionToolbar.refreshAfterParse();
 					});
 
@@ -669,7 +662,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 					SelectionAfterParse selection = selectionAfterParse;
 					if (selection != null && selection.source().equals(text)) {
 						FxThreadUtil.run(() -> {
-							if (selectionAfterParse == selection && unit == resultingUnit && text.equals(editor.getText())) {
+							if (selectionAfterParse == selection && ast == newSnapshot && text.equals(editor.getText())) {
 								selectionAfterParse = null;
 								select(selection.member());
 							}
@@ -692,14 +685,13 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	 */
 	private void populateInheritanceTracking() {
 		Workspace localWorkspace = workspace;
-		CompilationUnitModel localUnit = unit;
-		ResolverAdapter localResolver = resolver;
-		if (localWorkspace == null || localUnit == null || localResolver == null)
+		AstSnapshot snapshot = ast;
+		if (localWorkspace == null || snapshot == null)
 			return;
+		ResolverAdapter localResolver = snapshot.resolver();
 		CompletableFuture.supplyAsync(() -> {
 			List<Inheritance> inheritances = new ArrayList<>();
-			List<ClassModel> classModels = localUnit.getRecursiveChildrenOfType(ClassModel.class);
-			for (ClassModel classModel : classModels) {
+			for (ClassModel classModel : snapshot.classes()) {
 				// Resolve what class each model represents.
 				PathNode<?> classPath = getResolvedPath(localResolver, classModel);
 				if (classPath == null)
@@ -788,9 +780,10 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	 * Parse the AST for foldable regions and update the {@link #foldTracking}.
 	 */
 	private void populateFoldTracking() {
-		CompilationUnitModel localUnit = unit;
-		if (localUnit == null || editor == null)
+		AstSnapshot snapshot = ast;
+		if (snapshot == null || editor == null)
 			return;
+		CompilationUnitModel localUnit = snapshot.unit();
 
 		CompletableFuture.supplyAsync(() -> {
 			List<FoldRegion> regions = new ArrayList<>();
@@ -799,7 +792,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 			if (imports.size() > 1)
 				addFoldRegion(regions, imports.getFirst().getRange().begin(), imports.getLast().getRange().end());
 
-			for (ClassModel classModel : localUnit.getRecursiveChildrenOfType(ClassModel.class)) {
+			for (ClassModel classModel : snapshot.classes()) {
 				Range classRange = classModel.getRange();
 				NamedModel classNameModel = classModel.getNameModel();
 				int classStart = classNameModel == null ? classRange.begin() : classNameModel.getRange().begin();
@@ -835,13 +828,12 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 				FxThreadUtil.run(() -> editor.redrawParagraphGraphics());
 			return;
 		}
-		CompilationUnitModel localUnit = unit;
-		ResolverAdapter localResolver = resolver;
-		if (localUnit == null || editor == null)
+		AstSnapshot snapshot = ast;
+		if (snapshot == null || editor == null)
 			return;
-		CompletableFuture.supplyAsync(() -> JavaInlayHints.collect(localUnit, localResolver), ThreadUtil.executor())
+		CompletableFuture.supplyAsync(() -> JavaInlayHints.collect(snapshot.unit(), snapshot.resolver()), ThreadUtil.executor())
 				.thenAcceptAsync(hints -> {
-					if (unit != localUnit || editor == null)
+					if (ast != snapshot || editor == null)
 						return;
 					inlayHintTracking.clear();
 					inlayHintTracking.addItems(hints);
@@ -853,14 +845,13 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 				});
 	}
 
-	private void applySemanticHighlighting(@Nonnull CompilationUnitModel localUnit,
-	                                       @Nonnull ResolverAdapter localResolver,
+	private void applySemanticHighlighting(@Nonnull AstSnapshot snapshot,
 	                                       @Nonnull String expectedSource) {
-		CompletableFuture.supplyAsync(() -> JavaSemanticHighlighter.collect(localUnit, localResolver), ThreadUtil.executor())
+		CompletableFuture.supplyAsync(() -> JavaSemanticHighlighter.collect(snapshot.unit(), snapshot.resolver()), ThreadUtil.executor())
 				.thenAcceptAsync(spans -> {
-					if (spans.isEmpty() || editor == null || unit != localUnit || !expectedSource.equals(editor.getText()))
+					if (spans.isEmpty() || editor == null || ast != snapshot || !expectedSource.equals(editor.getText()))
 						return;
-					var current = editor.getStyleSpans();
+					var current = editor.getCodeArea().getStyleSpans(0, editor.getTextLength());
 					if (current.length() != expectedSource.length())
 						return;
 					editor.setStyleSpans(0, JavaSemanticHighlighter.merge(current, spans));
@@ -881,7 +872,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 	@Nullable
 	JavaConstantExpressions.Replacement constantReplacementForSelection(String source, int start, int end) {
-		HoverSource snapshot = hoverSource;
+		AstSnapshot snapshot = ast;
 		if (snapshot == null || !source.equals(snapshot.unit().getInputSource()))
 			return null;
 		return JavaConstantExpressions.replacementForSelection(snapshot.unit(), snapshot.resolver(), start, end);
@@ -904,15 +895,14 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 			}
 			return;
 		}
-		CompilationUnitModel localUnit = unit;
-		ResolverAdapter localResolver = resolver;
-		if (localUnit == null || localResolver == null || editor == null)
+		AstSnapshot snapshot = ast;
+		if (snapshot == null || editor == null)
 			return;
 
 		long gen = codeLensGeneration.incrementAndGet();
 		CompletableFuture.supplyAsync(() -> JavaCodeLens.collect(
-				localUnit,
-				localResolver,
+				snapshot.unit(),
+				snapshot.resolver(),
 				workspace,
 				commentManager,
 				searchService,
@@ -921,7 +911,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 				showComments,
 				() -> codeLensGeneration.get() != gen || editor == null
 		), ThreadUtil.executor()).thenAcceptAsync(items -> {
-			if (codeLensGeneration.get() != gen || unit != localUnit || editor == null)
+			if (codeLensGeneration.get() != gen || ast != snapshot || editor == null)
 				return;
 			codeLensTracking.clear();
 			codeLensTracking.addItems(items);
@@ -975,13 +965,14 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 	@Nullable
 	private MenuItem createLocalUsagesAction(@Nonnull CodeArea area, int position, double screenX, double screenY) {
-		CompilationUnitModel snapshot = unit;
+		AstSnapshot snapshot = ast;
 		if (snapshot == null)
 			return null;
-		String source = snapshot.getInputSource();
+		CompilationUnitModel localUnit = snapshot.unit();
+		String source = localUnit.getInputSource();
 		if (!source.equals(area.getText()))
 			return null;
-		VariableModel declaration = JavaVariableUsages.resolveAt(snapshot, position);
+		VariableModel declaration = JavaVariableUsages.resolveAt(localUnit, position);
 		if (declaration == null)
 			return null;
 		return Menus.action("menu.search.find-usages", CarbonIcons.CODE_REFERENCE, () -> {
@@ -992,13 +983,11 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 	@Nullable
 	private VariableValueHover.Preview resolveVariableValue(int offset) {
-		HoverSource snapshot = hoverSource;
+		AstSnapshot snapshot = ast;
 		if (snapshot == null || parseThreadPool.isShutdown() || !snapshot.unit().getInputSource().equals(editor.getText()))
 			return null;
 		return JavaVariableValues.resolve(snapshot.unit(), snapshot.resolver(), offset);
 	}
-
-	private record HoverSource(CompilationUnitModel unit, ResolverAdapter resolver) {}
 
 	private void showLocalUsages(@Nonnull CodeArea area, @Nonnull String source, @Nonnull List<Range> usages,
 	                            double screenX, double screenY) {
@@ -1091,7 +1080,8 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 			}
 
 			// Check AST model has been generated
-			if (unit == null) {
+			AstSnapshot snapshot = ast;
+			if (snapshot == null) {
 				logger.warn("Could not request context menu, AST model not available");
 				return;
 			}
@@ -1108,7 +1098,7 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 
 			// Create menu
 			int offsetHitIndex = offset(hit.getInsertionIndex());
-			Object literalValue = findSearchableLiteralValue(unit, offsetHitIndex);
+			Object literalValue = findSearchableLiteralValue(snapshot.unit(), offsetHitIndex);
 			if (literalValue != null) {
 				menu = cellConfigurationService.contextMenuOfConstant(literalValue);
 			} else {
@@ -1230,6 +1220,19 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 			case INT, LONG, FLOAT, DOUBLE -> content instanceof Number ? content : null;
 			default -> null;
 		};
+	}
+
+	@Nullable
+	protected static ClassModel findInnermostClass(@Nonnull List<ClassModel> classes, int astPos) {
+		ClassModel innermost = null;
+		for (ClassModel candidate : classes) {
+			Range candidateRange = candidate.getRange();
+			if (!candidateRange.isWithin(astPos))
+				continue;
+			if (innermost == null || candidateRange.length() < innermost.getRange().length())
+				innermost = candidate;
+		}
+		return innermost;
 	}
 
 	@Nullable
@@ -1453,7 +1456,21 @@ public class JavaContextActionSupport implements EditorComponent, UpdatableNavig
 	}
 
 	/**
-	 * Button/label detailing the current availability of the {@link #unit}.
+	 * Snapshot of the current AST state.
+	 *
+	 * @param unit
+	 * 		Parsed compilation unit.
+	 * @param resolver
+	 * 		Resolver bound to the unit.
+	 * @param classes
+	 * 		All class models in the unit, including nested and anonymous ones.
+	 */
+	private record AstSnapshot(@Nonnull CompilationUnitModel unit,
+	                           @Nonnull ResolverAdapter resolver,
+	                           @Nonnull List<ClassModel> classes) {}
+
+	/**
+	 * Button/label detailing the current availability of the {@link #ast AST}.
 	 */
 	public static class AstAvailabilityButton extends Button {
 		private AstAvailabilityButton() {

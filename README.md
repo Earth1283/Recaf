@@ -62,7 +62,7 @@ Recaf's bytecode assembler makes changing low level class files easy. Complex as
     - Analysis: See what values are on the stack and in local variables at any point in the method. Click a line and it updates to show what happens at that point in the code.
     - Declared Variables: A table of all variables, how they are used, and single-click navigation to jump between those usages.
     - Java to Bytecode: Write simple Java source code on the left hand side, see the equivalent Java bytecode on the right hand side. You can easily generate complex bytecode from source code, then copy and paste it into the assembler wherever you want.
-    - Snippets: Find yourself writing the same debug `println` call all the time? Save it as a snippet and access it any time. Copy and paste ready debug prints are the lifeblood of any programmer desparately debugging some third party code whose authors went the way of the dinosaur.
+    - Snippets: Find yourself writing the same debug `println` call all the time? Save it as a snippet and access it any time. Copy and paste ready debug prints are the lifeblood of any programmer desperately debugging some third party code whose authors went the way of the dinosaur.
     </details>
 
 <details>
@@ -77,7 +77,7 @@ Recaf offers a host of tools to make working with obfuscated code as easy as pos
     - Support for mass-renaming obfuscated classes and their members via pattern-driven mapping generators.
     - Want more control over renaming? You can manually rename classes and their members too. You can even export the mappings to a variety of formats for use in other tools when you're done.
 
-- Silent backround measures:
+- Silent background measures:
     - Specially crafted class files with the intent of crashing reverse engineering tools are automatically patched when opened in Recaf. If you want to control the level of detail for automated patches to be more or less thorough you can change the patch mode in the config.
     - Specially crafted jar/zip files are read as the JVM does, bypassing sneaky tricks that can trick reverse engineering tools into showing the wrong data. Try comparing [some sample jars](https://recaf.coley.software/user/obfuscation/zip.html) to other tools and you can see how other tools get confused where Recaf does not.
     </details>

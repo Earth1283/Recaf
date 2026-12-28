@@ -1,18 +1,22 @@
 package software.coley.recaf.ui.control.richtext.syntax;
 
 import jakarta.annotation.Nonnull;
+import jakarta.annotation.Nullable;
 import org.fxmisc.richtext.model.StyleSpans;
 import org.fxmisc.richtext.model.StyleSpansBuilder;
 import org.slf4j.Logger;
-import regexodus.Matcher;
-import regexodus.Pattern;
 import software.coley.collections.Lists;
 import software.coley.recaf.analytics.logging.Logging;
 import software.coley.recaf.util.IntRange;
 import software.coley.recaf.util.RegexUtil;
 
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Regex backed syntax highlighter.
@@ -22,8 +26,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 	private static final Logger logger = Logging.get(RegexSyntaxHighlighter.class);
-	private static final Map<List<RegexRule>, Pattern> patternCache = new ConcurrentHashMap<>();
 	private final RegexRule rootRule;
+	private final CompiledRules compiledRules;
 
 	/**
 	 * @param rootRule
@@ -31,6 +35,21 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 	 */
 	public RegexSyntaxHighlighter(@Nonnull RegexRule rootRule) {
 		this.rootRule = rootRule;
+		this.compiledRules = CompiledRules.compile(rootRule.subRules());
+	}
+
+	/**
+	 * @param rootRule
+	 * 		Root rule, constituting a language by its sub-rules.
+	 * @param maxSpans
+	 * 		Max span count to allow in output.
+	 * @param maxSpansPerLine
+	 * 		Max span count per line to allow in output.
+	 */
+	public RegexSyntaxHighlighter(@Nonnull RegexRule rootRule, int maxSpans, int maxSpansPerLine) {
+		super(maxSpans, maxSpansPerLine);
+		this.rootRule = rootRule;
+		this.compiledRules = CompiledRules.compile(rootRule.subRules());
 	}
 
 	@Nonnull
@@ -38,7 +57,7 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 	protected StyleSpans<Collection<String>> createStyleSpansImpl(@Nonnull String text, int start, int end) {
 		try {
 			Region region = new Region(text, null, rootRule, start, end);
-			region.split(rootRule.subRules());
+			region.split(compiledRules);
 
 			StyleSpansBuilder<Collection<String>> builder = new StyleSpansBuilder<>();
 			region.visitBuilder(builder);
@@ -47,6 +66,11 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 			logger.error("Error creating style spans for text", t);
 			throw t;
 		}
+	}
+
+	@Override
+	protected long estimateScanLength(@Nonnull String text, int start, int end) {
+		return markedScanLength(rootRule, text, start, end);
 	}
 
 	@Nonnull
@@ -111,47 +135,135 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 	}
 
 	/**
-	 * @param rules
-	 * 		Rules to match against.
+	 * @param rule
+	 * 		Rule to scan for.
+	 * @param text
+	 * 		Text to scan.
+	 * @param start
+	 * 		Start index to scan from.
+	 * @param end
+	 * 		End index to scan to.
 	 *
-	 * @return Compiled regex pattern from the given rules.
+	 * @return Total length of all matches for the given rule in the given range.
 	 */
-	private static Pattern getCombinedPattern(List<RegexRule> rules) {
-		// Cache results. Very likely to encounter rule-collection again which makes it wise to save
-		// the result instead of re-computing every time.
-		return patternCache.computeIfAbsent(rules, RegexSyntaxHighlighter::createCombinedPattern);
+	private static long markedScanLength(@Nonnull RegexRule rule, @Nonnull String text, int start, int end) {
+		long total = 0;
+		String open = rule.backtrackMark();
+		String close = rule.advanceMark();
+		if (open != null && close != null)
+			total += scanLength(text, start, end, open, close);
+		for (RegexRule subRule : rule.subRules())
+			total += markedScanLength(subRule, text, start, end);
+		return total;
 	}
 
 	/**
-	 * @param rules
-	 * 		Rules to match against.
+	 * @param text
+	 * 		Text to scan.
+	 * @param start
+	 * 		Start index to scan from.
+	 * @param end
+	 * 		End index to scan to.
+	 * @param open
+	 * 		Opening mark to search for.
+	 * @param close
+	 * 		Closing mark to search for.
 	 *
-	 * @return Compiled regex pattern from the given rules.
+	 * @return Total length of all matches for the given opening and closing marks in the given range.
 	 */
-	private static Pattern createCombinedPattern(List<RegexRule> rules) {
-		// Dummy pattern
-		if (rules.isEmpty()) return RegexUtil.pattern("({EMPTY}EMPTY)");
-		StringBuilder sb = new StringBuilder();
-		for (RegexRule rule : rules) {
-			String pattern = rule.regex();
-			sb.append("({").append(rule.name()).append("}").append(pattern).append(")|");
+	private static long scanLength(@Nonnull String text, int start, int end, @Nonnull String open, @Nonnull String close) {
+		// Each closing mark is searched for at most once, since the opening marks are visited in order.
+		long total = 0;
+		int closer = 0;
+		for (int opener = text.indexOf(open, start); opener >= 0 && opener < end; opener = text.indexOf(open, opener + 1)) {
+			// A closing mark must come after at least one character of the body.
+			int bodyStart = opener + open.length() + 1;
+			if (closer != -1 && closer < bodyStart) {
+				closer = text.indexOf(close, bodyStart);
+				if (closer >= end)
+					closer = -1;
+			}
+			total += (closer == -1 ? end : closer) - opener;
 		}
-		return RegexUtil.pattern(sb.substring(0, sb.length() - 1));
+		return total;
 	}
 
 	/**
-	 * @param rules
-	 * 		Rules to search for.
-	 * @param matcher
-	 * 		Matcher to pull rule name from using matched group's name.
-	 *
-	 * @return Rule with matching name as matched group.
+	 * Compiled rules for a language, including all sub-rules.
 	 */
-	private static RegexRule getRuleFromMatcher(Collection<RegexRule> rules, Matcher matcher) {
-		return rules.stream()
-				.filter(rule -> matcher.group(rule.name()) != null)
-				.findFirst()
-				.orElse(null);
+	private static final class CompiledRules {
+		private final Pattern pattern;
+		private final RegexRule[] rules;
+		private final CompiledRules[] subRules;
+		private final int[] groups;
+
+		/**
+		 * @param pattern
+		 * 		Combined pattern of all rules.
+		 * @param rules
+		 * 		Rule list, in precedence order.
+		 * @param subRules
+		 * 		Sub-rules for each rule, in precedence order.
+		 * @param groups
+		 * 		Wrapper group numbers for each rule, in precedence order.
+		 */
+		private CompiledRules(@Nonnull Pattern pattern, @Nonnull RegexRule[] rules,
+		                      @Nonnull CompiledRules[] subRules, @Nonnull int[] groups) {
+			this.pattern = pattern;
+			this.rules = rules;
+			this.subRules = subRules;
+			this.groups = groups;
+		}
+
+		/**
+		 * @param rules
+		 * 		Rules to match against, in precedence order.
+		 *
+		 * @return Compiled rules including those of all sub-rules, or {@code null} if there is nothing to match.
+		 */
+		@Nullable
+		private static CompiledRules compile(@Nonnull List<RegexRule> rules) {
+			if (rules.isEmpty())
+				return null;
+
+			// Combine the rules into one pattern joined with '|', where each rule is wrapped in a group named after it.
+			StringBuilder sb = new StringBuilder();
+			for (RegexRule rule : rules)
+				sb.append("(?<").append(rule.name()).append('>').append(rule.regex()).append(")|");
+			sb.setLength(sb.length() - 1);
+			Pattern pattern = RegexUtil.pattern(sb.toString());
+
+			// Wrapper group numbers must come from the compiled pattern, since the rule regexes have groups of their own.
+			Map<String, Integer> namedGroups = pattern.namedGroups();
+			int[] groups = new int[rules.size()];
+			RegexRule[] ruleArray = rules.toArray(new RegexRule[0]);
+			CompiledRules[] subRules = new CompiledRules[ruleArray.length];
+			for (int i = 0; i < ruleArray.length; i++) {
+				// Invalid rules (duplicate or malformed names, bad regex) are replaced by a pattern that
+				// never matches non-empty text. The rules have no groups in it, so there is nothing to match.
+				Integer group = namedGroups.get(ruleArray[i].name());
+				if (group == null)
+					return null;
+
+				groups[i] = group;
+				subRules[i] = compile(ruleArray[i].subRules());
+			}
+			return new CompiledRules(pattern, ruleArray, subRules, groups);
+		}
+
+		/**
+		 * @param matcher
+		 * 		Matcher of {@link #pattern} that has just found a match.
+		 *
+		 * @return Index of the rule whose wrapper group took part in the match.
+		 */
+		private int matchedRuleIndex(@Nonnull Matcher matcher) {
+			// The rules are joined with '|', so only one rule's wrapper group can take part in a match.
+			for (int i = 0; i < groups.length; i++)
+				if (matcher.start(groups[i]) >= 0)
+					return i;
+			throw new IllegalStateException("No rule matched");
+		}
 	}
 
 	/**
@@ -179,7 +291,7 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 		 * @param end
 		 * 		End offset in complete text.
 		 */
-		public Region(String text, Region parent, RegexRule rule, int start, int end) {
+		public Region(@Nonnull String text, @Nullable Region parent, @Nonnull RegexRule rule, int start, int end) {
 			this.text = text;
 			this.parent = parent;
 			this.rule = rule;
@@ -190,12 +302,12 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 		/**
 		 * Splits this node into subregions based on the given rules.
 		 *
-		 * @param rules
-		 * 		Rules to match and split by.
+		 * @param compiled
+		 * 		Compiled rules to match and split by, or {@code null} when there are none.
 		 */
-		public void split(List<RegexRule> rules) {
+		private void split(@Nullable CompiledRules compiled) {
 			// Skip when no rules are given.
-			if (rules.isEmpty())
+			if (compiled == null)
 				return;
 
 			// Match within give region
@@ -203,17 +315,16 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 			if (localText.isEmpty())
 				return;
 
-			Matcher matcher = getCombinedPattern(rules).matcher(localText);
+			Matcher matcher = compiled.pattern.matcher(localText);
 			while (matcher.find()) {
 				// Create region from found match
 				int localStart = matcher.start();
 				int localEnd = matcher.end();
-				RegexRule matchedRule = getRuleFromMatcher(rules, matcher);
-				Region localChild = new Region(text, this, matchedRule, start + localStart, start + localEnd);
+				int ruleIndex = compiled.matchedRuleIndex(matcher);
+				Region localChild = new Region(text, this, compiled.rules[ruleIndex], start + localStart, start + localEnd);
 
 				// Break the new region into smaller ones if the rule associated with the match has sub-rules.
-				List<RegexRule> subrules = matchedRule.subRules();
-				if (!subrules.isEmpty()) localChild.split(subrules);
+				localChild.split(compiled.subRules[ruleIndex]);
 
 				// Add child (splitting technically handled in output logic)
 				children.add(localChild);
@@ -227,7 +338,7 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 		 * @param builder
 		 * 		Builder to append to.
 		 */
-		public void visitBuilder(StyleSpansBuilder<Collection<String>> builder) {
+		public void visitBuilder(@Nonnull StyleSpansBuilder<Collection<String>> builder) {
 			int lastEnd = start;
 
 			// Add children
@@ -253,6 +364,7 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 		/**
 		 * @return List of classes for matching the {@link #rule} in this region.
 		 */
+		@Nonnull
 		public List<String> currentClasses() {
 			if (parent == null) return Collections.emptyList();
 			return Lists.combine(parent.currentClasses(), rule.classes());
@@ -261,6 +373,7 @@ public class RegexSyntaxHighlighter extends AbstractSyntaxHighlighter {
 		/**
 		 * @return List of classes for unmatched sections in this region.
 		 */
+		@Nonnull
 		public List<String> unmatchedClasses() {
 			if (parent == null) return Collections.emptyList();
 			return Lists.combine(parent.unmatchedClasses(), parent.rule.classes());

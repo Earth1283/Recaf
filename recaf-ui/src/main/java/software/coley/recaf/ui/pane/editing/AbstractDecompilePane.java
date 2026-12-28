@@ -87,6 +87,7 @@ import software.coley.recaf.util.StringDiff;
 import software.coley.recaf.workspace.model.Workspace;
 import software.coley.sourcesolver.model.CompilationUnitModel;
 
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -175,13 +176,15 @@ public class AbstractDecompilePane extends BorderPane implements ClassNavigable,
 		editor.setProblemTracking(problemTracking);
 		editor.getRootLineGraphicFactory().addDefaultCodeGraphicFactories();
 		contextActionSupport.install(editor);
-		editor.getCaretPosEventStream().addObserver(change -> {
-			if (!recordsNavigationHistory)
-				return;
-			PathNode<?> enclosingPath = contextActionSupport.getEnclosingDeclarationPath(change.getNewValue(), false);
-			if (enclosingPath != null)
-				navigationHistoryService.record(enclosingPath);
-		});
+		editor.getCaretPosEventStream()
+				.successionEnds(Duration.ofMillis(Editor.SHORT_DELAY_MS))
+				.addObserver(change -> {
+					if (!recordsNavigationHistory)
+						return;
+					PathNode<?> enclosingPath = contextActionSupport.getEnclosingDeclarationPath(change.getNewValue(), false);
+					if (enclosingPath != null)
+						navigationHistoryService.record(enclosingPath);
+				});
 		if (tabCompletionConfig.isEnabledInJavaSource())
 			editor.setTabCompleter(new JavaTabCompleter(contextActionSupport, cellConfigurationService, typeIndexService, tabCompletionConfig));
 		searchBar.install(editor);

@@ -35,6 +35,7 @@ public class IllegalNameMappingTransformer implements JvmClassTransformer {
 	                      @Nonnull JvmClassInfo initialClassState) throws TransformationException {
 		// Create mappings for classes and members with illegal names.
 		// Anything that already has a name in the current mappings will be ignored.
+		// Anything that was mapped in a prior pass we also ignore, since we don't want to re-map something that was already mapped.
 		IntermediateMappings mappings = context.getMappings();
 		String ownerName = initialClassState.getName();
 		if (ILLEGAL_NAME_FILTER.shouldMapClass(initialClassState) && mappings.getMappedClassName(ownerName) == null)
@@ -43,13 +44,13 @@ public class IllegalNameMappingTransformer implements JvmClassTransformer {
 			String fieldDesc = field.getDescriptor();
 			String fieldName = field.getName();
 			if (ILLEGAL_NAME_FILTER.shouldMapField(initialClassState, field) && mappings.getMappedFieldName(ownerName, fieldName, fieldDesc) == null)
-				mappings.addField(ownerName, fieldDesc, field.getName(), NAME_GENERATOR.mapField(initialClassState, field));
+				mappings.addField(ownerName, fieldDesc, fieldName, NAME_GENERATOR.mapField(initialClassState, field));
 		}
 		for (MethodMember method : initialClassState.getMethods()) {
 			String methodDesc = method.getDescriptor();
 			String methodName = method.getName();
 			if (ILLEGAL_NAME_FILTER.shouldMapMethod(initialClassState, method) && mappings.getMappedMethodName(ownerName, methodName, methodDesc) == null)
-				mappings.addMethod(ownerName, methodDesc, method.getName(), NAME_GENERATOR.mapMethod(initialClassState, method));
+				mappings.addMethod(ownerName, methodDesc, methodName, NAME_GENERATOR.mapMethod(initialClassState, method));
 		}
 	}
 

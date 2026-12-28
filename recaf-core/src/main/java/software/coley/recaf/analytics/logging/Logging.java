@@ -1,16 +1,12 @@
 package software.coley.recaf.analytics.logging;
 
-import io.jstach.rainbowgum.LogAppender;
 import io.jstach.rainbowgum.LogConfig;
 import io.jstach.rainbowgum.LogEncoder;
 import io.jstach.rainbowgum.LogEvent;
 import io.jstach.rainbowgum.LogFormatter;
 import io.jstach.rainbowgum.LogOutput;
-import io.jstach.rainbowgum.LogRouter.Router.RouterFactory;
-import io.jstach.rainbowgum.MetaLog;
 import io.jstach.rainbowgum.RainbowGum;
-import io.jstach.rainbowgum.output.FileOutput;
-import io.jstach.rainbowgum.output.FileOutputBuilder;
+import io.jstach.rainbowgum.file.FileOutput;
 import jakarta.annotation.Nonnull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,12 +40,14 @@ public class Logging {
 	private static final List<LogConsumer<String>> logConsumers = new CopyOnWriteArrayList<>();
 	private static final Map<Path, FileLogSink> fileSinks = new ConcurrentHashMap<>();
 	private static final LogConfig FILE_OUTPUT_CONFIG = LogConfig.builder().build();
-	private static final LogEncoder CONSOLE_ENCODER = createConsoleEncoder();
-	private static final LogEncoder FILE_ENCODER = LogFormatter.builder()
+	private static final LogFormatter CONSOLE_FORMATTER = createConsoleFormatter();
+	private static final LogEncoder FILE_ENCODER = LogEncoder.of(LogFormatter.builder()
 			.timeStamp(DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSXXX").withZone(ZoneId.systemDefault()))
 			.text(" [").threadName().text("#").threadId().text("] ")
 			.add(LogFormatter.LevelFormatter.ofRightPadded())
-			.text(" ").loggerName().text(": ").message().newline().throwable().encoder();
+			.text(" ").loggerName().text(": ").message().newline().throwable()
+			.build())
+			.provide("recaf-file", FILE_OUTPUT_CONFIG);
 	private static volatile boolean configured;
 	private static volatile boolean consoleOnStandardError;
 	private static volatile Level interceptLevel = Level.INFO;
@@ -170,23 +168,22 @@ public class Logging {
 					route.level(System.Logger.Level.TRACE);
 					route.appender("console", appender -> {
 						appender.output(consoleOnStandardError ? LogOutput.ofStandardErr() : LogOutput.ofStandardOut());
-						appender.encoder(CONSOLE_ENCODER);
-						appender.flag(LogAppender.AppenderFlag.IMMEDIATE_FLUSH);
+						appender.encoder(LogEncoder.of(CONSOLE_FORMATTER));
 					});
-					route.factory(RouterFactory.of(event -> {
+					route.filter(event -> {
 						if (!fileSinks.isEmpty() && RecafLoggingFilter.allowsFile(event.loggerName(), event.level()))
 							fileSinks.values().forEach(sink -> sink.write(event));
 						return RecafLoggingFilter.allowsConsole(event.loggerName(), event.level()) ? event : null;
-					}));
+					});
 				})
 				.build();
 	}
 
 	/**
-	 * @return Console log encoder.
+	 * @return Console log formatter.
 	 */
 	@Nonnull
-	private static LogEncoder createConsoleEncoder() {
+	private static LogFormatter createConsoleFormatter() {
 		// HH:mm:ss.SSS [Class/Thread] LEVEL : MESSAGE
 		DateTimeFormatter formatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
 				.withZone(ZoneId.systemDefault());
@@ -209,7 +206,7 @@ public class Logging {
 				.message()
 				.newline()
 				.throwable()
-				.encoder();
+				.build();
 	}
 
 	/**
@@ -253,12 +250,12 @@ public class Logging {
 		private FileLogSink(@Nonnull Path path) {
 			this.path = path;
 
-			output = new FileOutputBuilder("recaf-file")
-					.fileName(path.toString())
-					.append(true)
-					.prudent(true)
-					.bufferSize(FileOutput.DEFAULT_BUFFER_SIZE)
-					.build();
+			output = FileOutput.of(builder -> builder
+							.fileName(path.toString())
+							.append(true)
+							.prudent(true)
+							.bufferSize(FileOutput.DEFAULT_BUFFER_SIZE))
+					.provide("recaf-file", FILE_OUTPUT_CONFIG);
 			output.start(FILE_OUTPUT_CONFIG);
 
 			// Ensure we close the file output when the JVM shuts down.
@@ -274,7 +271,7 @@ public class Logging {
 				output.write(event, buffer);
 				output.flush();
 			} catch (UncheckedIOException ex) {
-				MetaLog.error(Logging.class, "Failed to write log file " + path, ex);
+				System.err.println("Failed to write log file " + path + ": " + ex.getMessage());
 			}
 		}
 
