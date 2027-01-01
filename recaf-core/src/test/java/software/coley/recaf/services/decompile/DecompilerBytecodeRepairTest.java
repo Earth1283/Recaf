@@ -331,6 +331,9 @@ class DecompilerBytecodeRepairTest extends TestBase {
 		config.getFilterRemoveConstantDefinitions().setValue(true);
 		DecompileResult r4 = decompilerManager.decompile(cfr, ws, cls).get(5, TimeUnit.SECONDS);
 		assertNotSame(r3, r4);
+
+		config.getFilterRepairSpills().setValue(false);
+		assertNotSame(r4, decompilerManager.decompile(cfr, ws, cls).get(5, TimeUnit.SECONDS));
 	}
 
 	@Test

@@ -365,6 +365,16 @@ and runs it to build world packs. Both do what the finding says. Whether that is
 
 ## Decompiler view
 
+Recaf automatically simplifies repeated self-assignments such as `this = this;` and reconnects expressions
+split across temporary variables. In methods with repeated copies or a recognized constant XOR test, it can
+also put shuffled blocks back in control-flow order and collapse identical branch paths. This helps both
+CFR and Vineflower follow the same command arguments through a method. The repair works on temporary class
+bytes in the editor and source export. The workspace and exported JAR keep the original bytecode.
+
+To compare with the original variable layout, turn off **Simplify redundant temporary variables** in the
+decompiler settings. **Wrap long byte arrays into compact rows** controls the layout of long decimal byte
+initializers. Their values stay unchanged. Both settings are on by default.
+
 Use **Clean view** in the lower-right corner of a JVM editor to read a simplified copy of the current class.
 Save or undo pending edits first. The toggle applies only to this tab. Switch it off to return to the editable
 source. The class in the workspace and the exported JAR stay unchanged.
@@ -414,8 +424,9 @@ Comments for members that print no declaration of their own, such as static init
 to the class and name the member, for example `<clinit>: Config path: settings.x`.
 
 Parameter names come from what the server calls the method with (`onCommand`, `onTabComplete`, `execute`), `event` for
-event handlers, and otherwise from the type of the parameter. Methods that already have variable names are left alone, and so is a parameter that the method writes to, since
-optimized code sometimes reuses its slot for something else.
+event handlers, and otherwise from the type of the parameter. Recaf leaves existing variable names alone.
+Copying a parameter straight back into its own slot keeps the suggested name. Assigning another value to
+the slot prevents naming it because optimized code sometimes reuses it for something else.
 
 The comments use the plugin index and the last security report. Decompiling never waits for either and never starts a
 scan. If a class is decompiled before they are ready, it is decompiled again when they are, and classes that are open

@@ -36,6 +36,8 @@ public class DecompilerManagerConfig extends BasicConfigContainer implements Ser
 	private final ObservableBoolean filterNonAsciiNames = new ObservableBoolean(false);
 	private final ObservableBoolean filterRepairTryCatch = new ObservableBoolean(true);
 	private final ObservableBoolean filterRepairDebugRanges = new ObservableBoolean(true);
+	private final ObservableBoolean filterRepairSpills = new ObservableBoolean(true);
+	private final ObservableBoolean formatByteArrays = new ObservableBoolean(true);
 	private final ObservableBoolean filterRemoveConstantDefinitions = new ObservableBoolean(false);
 	private final ObservableBoolean filterAstAnalysisMode = new ObservableBoolean(false);
 
@@ -59,6 +61,8 @@ public class DecompilerManagerConfig extends BasicConfigContainer implements Ser
 		addValue(new BasicConfigValue<>("filter-names-ascii", boolean.class, filterNonAsciiNames));
 		addValue(new BasicConfigValue<>("filter-repair-try-catch", boolean.class, filterRepairTryCatch));
 		addValue(new BasicConfigValue<>("filter-repair-debug-ranges", boolean.class, filterRepairDebugRanges));
+		addValue(new BasicConfigValue<>("filter-repair-spills", boolean.class, filterRepairSpills));
+		addValue(new BasicConfigValue<>("format-byte-arrays", boolean.class, formatByteArrays));
 		addValue(new BasicConfigValue<>("filter-remove-constant-definitions", boolean.class, filterRemoveConstantDefinitions));
 		addValue(new BasicConfigValue<>("filter-ast-analysis-mode", boolean.class, filterAstAnalysisMode));
 	}
@@ -191,6 +195,18 @@ public class DecompilerManagerConfig extends BasicConfigContainer implements Ser
 		return filterRepairDebugRanges;
 	}
 
+	/** @return Whether to reconnect expressions split across redundant temporary locals. */
+	@Nonnull
+	public ObservableBoolean getFilterRepairSpills() {
+		return filterRepairSpills;
+	}
+
+	/** @return Whether to wrap long byte arrays into compact rows. */
+	@Nonnull
+	public ObservableBoolean getFormatByteArrays() {
+		return formatByteArrays;
+	}
+
 	/**
 	 * @return {@code true} to propagate inlineable constants and remove dead constant definitions in decompiled Java text.
 	 */
@@ -225,6 +241,8 @@ public class DecompilerManagerConfig extends BasicConfigContainer implements Ser
 		h = 31 * h + Boolean.hashCode(filterNonAsciiNames.getValue());
 		h = 31 * h + Boolean.hashCode(filterRepairTryCatch.getValue());
 		h = 31 * h + Boolean.hashCode(filterRepairDebugRanges.getValue());
+		h = 31 * h + Boolean.hashCode(filterRepairSpills.getValue());
+		h = 31 * h + Boolean.hashCode(formatByteArrays.getValue());
 		h = 31 * h + Boolean.hashCode(filterRemoveConstantDefinitions.getValue());
 		h = 31 * h + Boolean.hashCode(filterAstAnalysisMode.getValue());
 		return h;

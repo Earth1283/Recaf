@@ -38,6 +38,12 @@ class PluginNotesTest extends TestBase {
 	}
 
 	@Test
+	void unknownKeysDoNotLeaveTrailingPunctuation() {
+		var element = new PluginElement(PluginElementKind.COMMAND_EXECUTOR, "", CodeLocation.ofClass("a/f"), null, null);
+		assertEquals(List.of("Command executor"), PluginNotes.of(eventClass, index(element), null, 6).classLines());
+	}
+
+	@Test
 	void membersWithoutADeclarationAreMovedToTheClass() {
 		CodeLocation clinit = CodeLocation.ofMember("a/f", "<clinit>", "()V");
 		PluginIndex index = index(new PluginElement(PluginElementKind.CONFIG_KEY, "settings.x", clinit, null, null));

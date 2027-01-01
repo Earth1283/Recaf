@@ -224,6 +224,43 @@ class RealJarsRegressionTest extends TestBase {
 	}
 
 	@Test
+	void strengthSmpRestoresCommandBranchesAndListenerCleanupInBothEngines() throws Exception {
+		Path jar = REAL_JARS.resolve("StrengthSMP-protected.jar");
+		assumeTrue(Files.isRegularFile(jar), "Missing fixture: " + jar);
+		var resource = loadJar(jar, null);
+		Workspace workspace = new BasicWorkspace(resource);
+		try {
+			var classes = resource.getJvmClassBundle();
+			var command = classes.get("com/strengthsmp/plugin/commands/ChargeCommand");
+			var listener = classes.get("com/strengthsmp/plugin/listeners/ShieldListener");
+			byte[] original = command.getBytecode().clone();
+			for (String engine : List.of(CfrDecompiler.NAME, VineflowerDecompiler.NAME)) {
+				var decompiler = decompilerManager.getJvmDecompiler(engine);
+				for (var input : List.of(command, listener)) {
+					var result = decompilerManager.decompile(decompiler, workspace, input).get(30, TimeUnit.SECONDS);
+					assertEquals(DecompileResult.ResultType.SUCCESS, result.getType(), engine);
+					assertTrue(result.getDiagnostics().isEmpty(), result.getDiagnostics()::toString);
+					String source = result.getText();
+					assertNotNull(source);
+					assertFalse(source.contains("this = this;"), engine);
+					if (input == command) {
+						assertTrue(source.contains(".length < 1"), engine);
+						assertTrue(source.contains("Bukkit.getPlayer("), engine);
+						assertTrue(source.contains("clearCooldown("), engine);
+					} else {
+						assertTrue(source.contains("onUltimateBlock("), engine);
+						assertTrue(source.contains(".damage("), engine);
+					}
+				}
+			}
+			assertSame(command, classes.get(command.getName()));
+			assertArrayEquals(original, command.getBytecode());
+		} finally {
+			workspace.close();
+		}
+	}
+
+	@Test
 	void cleanPreviewShrinksUltraProtectWithoutReplacingTheClass() throws Exception {
 		Path jar = REAL_JARS.resolve("UltraProtect.jar");
 		assumeTrue(Files.isRegularFile(jar), "Missing fixture " + jar);

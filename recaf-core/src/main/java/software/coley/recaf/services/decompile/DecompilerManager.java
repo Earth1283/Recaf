@@ -112,12 +112,14 @@ public class DecompilerManager implements Service {
 	                          Function<Workspace, InheritanceGraph> graphProvider) {
 		this.config = config;
 		this.flowSimplifier = new DecompilerFlowSimplifier(graphProvider);
-		this.repairFilter = new DecompilerBytecodeRepairFilter(this::getServiceConfig);
+		this.repairFilter = new DecompilerBytecodeRepairFilter(this::getServiceConfig, graphProvider);
 		this.astAnalysisFilter = new AstAnalysisModeOutputFilter(this::getServiceConfig);
 		this.constantDefinitionFilter = new ConstantDefinitionRemovingOutputFilter(this::getServiceConfig);
 		addNestedClassFilter(repairFilter);
 		addOutputTextFilter(astAnalysisFilter);
 		addOutputTextFilter(constantDefinitionFilter);
+		addOutputTextFilter((workspace, info, code) -> getServiceConfig().getFormatByteArrays().getValue()
+				? ByteArrayLayout.format(code) : code);
 
 		// Register implementations
 		for (Decompiler implementation : implementations) {

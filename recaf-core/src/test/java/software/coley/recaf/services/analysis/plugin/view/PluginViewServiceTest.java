@@ -78,6 +78,7 @@ class PluginViewServiceTest extends TestBase {
 				public void h(a p) { p.getServer().getScheduler().runTaskTimer(p, new Runnable() { public void run() {} }, 1L, 1L); }
 				public void j(a p) { p = null; }
 				public void k(a p) {}
+				public void copy(a p) { p = p; }
 				public void x() throws Exception { Runtime.getRuntime().exec("calc"); }
 				public static class i implements Listener {
 					@EventHandler public void a(PlayerJoinEvent m) {}
@@ -187,6 +188,7 @@ class PluginViewServiceTest extends TestBase {
 		String text = decompile(decompiler, workspace, "a/g");
 
 		assertTrue(text.matches("(?s).*void k\\((final )?a plugin\\).*"), text);
+		assertTrue(text.matches("(?s).*void copy\\((final )?a plugin\\).*"), text);
 		assertFalse(text.matches("(?s).*void j\\((final )?a plugin\\).*"), text);
 	}
 

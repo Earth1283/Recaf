@@ -132,6 +132,8 @@ record PluginNotes(@Nonnull List<String> classLines,
 	@Nonnull
 	private static String elementLine(@Nonnull PluginElement element) {
 		PluginElementKind kind = element.kind();
+		if (element.key().isBlank())
+			return kind.displayName();
 		String detail = element.detail();
 		if (kind == PluginElementKind.EVENT_HANDLER && detail != null && !detail.isBlank())
 			return kind.displayName() + ": " + element.key() + " (priority " + detail + ")";

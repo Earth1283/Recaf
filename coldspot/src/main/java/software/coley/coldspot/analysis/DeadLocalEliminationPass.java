@@ -1,6 +1,7 @@
 package software.coley.coldspot.analysis;
 
 import jakarta.annotation.Nonnull;
+import jakarta.annotation.Nullable;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.FrameNode;
 import org.objectweb.asm.tree.IincInsnNode;
@@ -20,6 +21,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.objectweb.asm.Opcodes.*;
 
@@ -29,6 +31,15 @@ import static org.objectweb.asm.Opcodes.*;
  */
 public final class DeadLocalEliminationPass {
 	public int eliminate(@Nonnull MethodNode method) {
+		return eliminate(method, null);
+	}
+
+	/**
+	 * Optionally records loads after which the local is dead on every successor, including
+	 * exception handlers. A caller can use this to reconnect spilled values within a block.
+	 * No loads are reported if the analysis exceeds its budget.
+	 */
+	public int eliminate(@Nonnull MethodNode method, @Nullable Set<VarInsnNode> lastReads) {
 		InsnList code = method.instructions;
 		boolean stores = false;
 		for (AbstractInsnNode insn : code) {
@@ -86,7 +97,7 @@ public final class DeadLocalEliminationPass {
 			current.queued = false;
 			if ((remaining -= current.end - current.start + current.successors.size() + current.handlers.size()) < 0) return 0;
 			BitSet live = current.liveOut();
-			backwards(method, nodes, current, live, false);
+			backwards(method, nodes, current, live, false, null);
 			if (!live.equals(current.liveIn)) {
 				current.liveIn = live;
 				for (Block predecessor : current.predecessors) {
@@ -99,11 +110,12 @@ public final class DeadLocalEliminationPass {
 		}
 
 		int changes = 0;
-		for (Block current : blocks) changes += backwards(method, nodes, current, current.liveOut(), true);
+		for (Block current : blocks) changes += backwards(method, nodes, current, current.liveOut(), true, lastReads);
 		return changes;
 	}
 
-	private static int backwards(MethodNode method, AbstractInsnNode[] nodes, Block block, BitSet live, boolean rewrite) {
+	private static int backwards(MethodNode method, AbstractInsnNode[] nodes, Block block, BitSet live,
+	                             boolean rewrite, @Nullable Set<VarInsnNode> lastReads) {
 		BitSet protectedLocals = new BitSet();
 		for (Block handler : block.handlers) protectedLocals.or(handler.liveIn);
 		int changes = 0;
@@ -120,6 +132,9 @@ public final class DeadLocalEliminationPass {
 					}
 					live.clear(slot, slot + width);
 				} else {
+					if (lastReads != null && !live.get(slot) && !protectedLocals.get(slot) &&
+							(width == 1 || (!live.get(slot + 1) && !protectedLocals.get(slot + 1))))
+						lastReads.add(var);
 					live.set(slot, slot + width);
 				}
 			} else if (insn instanceof IincInsnNode increment) {
